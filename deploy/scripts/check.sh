@@ -37,7 +37,7 @@ LOG=$(mktemp -d "${TMPDIR:-/tmp}/llama-check.XXXXXX")
 
 # GPU kernels compared with the CPU backend: everything this model's graph uses, and the fork's
 # fused kernels. MUL_MAT is the gate for the matrix-multiply work (1297 cases).
-OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,GATED_DELTA_NET,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
+OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,L2_CLIP,GATED_DELTA_NET,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
 
 # C++ tests that need what this machine does not have:
 #   test-tokenizers-ggml-vocabs  the ggml-vocabs files (a separate download)
@@ -45,7 +45,9 @@ OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NO
 #   test-backend-ops             run in the kernels stage, against ROCm0 only
 # and one known failure that does not concern this deployment:
 #   test-chat                    the command-r7b template through the fork's cohere2 parser
-UNIT_EXCLUDE=${UNIT_EXCLUDE:-'^(test-backend-ops|test-tokenizers-ggml-vocabs|test-jinja-py|test-chat)$'}
+# and two Python conversion tests that need torch/transformers, which the system Python lacks:
+#   test-conversion-fp8, test-kv-cache-scales
+UNIT_EXCLUDE=${UNIT_EXCLUDE:-'^(test-backend-ops|test-tokenizers-ggml-vocabs|test-jinja-py|test-chat|test-conversion-fp8|test-kv-cache-scales)$'}
 
 declare -a RESULTS=()
 rc=0
