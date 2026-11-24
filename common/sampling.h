@@ -4,7 +4,6 @@
 
 #include "common.h"
 
-#include <random>
 #include <string>
 #include <vector>
 
@@ -86,38 +85,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
 
+// as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
-
-// counters for speculative sampling, summed over the draft positions that were verified
-struct common_sampler_spec_stats {
-    int64_t n_pos      = 0; // positions verified against a draft distribution
-    double  sum_min    = 0; // sum over positions of sum_t min(p_t, q_t): expected acceptance of the sampled draft
-    double  sum_greedy = 0; // sum over positions of p(argmax q): expected acceptance of a greedy draft
-    int64_t n_exact    = 0; // positions verified by exact match instead (backend-sampled token)
-};
-
-// one step of speculative sampling (Leviathan et al. 2023, Chen et al. 2023)
-//
-// cur_p holds the target distribution p (normalized .p over its entries, tokens not listed have p = 0),
-// q the draft distribution the draft token x was sampled from (sparse, normalized .p).
-// accept x with probability min(1, p(x)/q(x)); otherwise return a sample of norm(max(0, p - q)).
-// the returned token is distributed exactly as p for any q.
-// cost is O(|q| * cur_p.size): small with the usual top-k, a full-vocabulary cur_p makes it slow.
-llama_token common_sampler_spec_step(const llama_token_data_array & cur_p, const std::vector<llama_token_data> & q,
-        llama_token x, std::mt19937 & rng, bool & accepted, common_sampler_spec_stats * stats = nullptr);
-
-// like common_sampler_sample_and_accept_n, but each draft[i] was sampled from draft_q[i] and is verified
-// with common_sampler_spec_step instead of by exact match with the target's own sample. the target
-// distribution is taken with the grammar applied first, so a constrained position has p = 0 outside the
-// grammar. positions where a backend sampler picked the token fall back to exact match.
-// on replay (the draft was already accepted before a checkpoint restore) the draft is accepted as is.
-//
-// requires: idxs.size() == draft.size() + 1, draft_q.size() >= draft.size() unless is_replay
-//
-std::vector<llama_token> common_sampler_sample_and_accept_n_spec(struct common_sampler * gsmpl, struct llama_context * ctx,
-        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        std::mt19937 & rng, bool is_replay, common_sampler_spec_stats * stats = nullptr);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
@@ -145,6 +117,12 @@ std::string common_sampler_type_to_str(enum common_sampler_type cnstr);
 
 std::vector<enum common_sampler_type> common_sampler_types_from_names(const std::vector<std::string> & names);
 std::vector<enum common_sampler_type> common_sampler_types_from_chars(const std::string & chars);
+
+// add the strings that are a single token in the vocab to the preserved tokens
+void common_sampling_add_preserved_tokens(common_params_sampling & sampling, const llama_vocab * vocab, const std::vector<std::string> & tokens);
+
+// add grammar triggers, a trigger word that is a single token becomes a token trigger and must be a preserved token
+void common_sampling_add_grammar_triggers(common_params_sampling & sampling, const llama_vocab * vocab, std::vector<common_grammar_trigger> triggers);
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);

@@ -40,7 +40,7 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
         data.generation_prompt.compare(data.generation_prompt.size() - RESP_START.size(),
                                        RESP_START.size(), RESP_START) == 0;
 
-    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto gen = p.literal(data.generation_prompt);
         auto end = p.end();
 
@@ -83,12 +83,11 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
         return gen + reasoning + p.space() + content_before + p.optional(tools_parser) + end;
     });
 
-    data.parser = parser.save();
 
     if (include_grammar) {
         data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            parser.build_grammar(builder, data.grammar_lazy);
+            data.parser.build_grammar(builder, data.grammar_lazy);
         });
         data.grammar_triggers = {
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, ACTION_START },

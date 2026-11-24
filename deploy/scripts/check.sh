@@ -93,9 +93,9 @@ if want server; then
   fi
   # the test models are small; the server tests download them from Hugging Face on first use.
   # The tests listen on 8080 + 10 per worker by default, which is the live server's port: a test
-  # would then talk to the live server. PORT_BASE moves them (tests/conftest.py).
+  # would then talk to the live server. LLAMA_SERVER_TEST_PORT_BASE moves them (tests/conftest.py).
   if (cd "$LLAMA_DIR/tools/server/tests" && LLAMA_SERVER_BIN_PATH="$BIN/llama-server" \
-        PORT=${TEST_PORT_BASE:-18080} PORT_BASE=${TEST_PORT_BASE:-18080} \
+        PORT=${TEST_PORT_BASE:-18080} LLAMA_SERVER_TEST_PORT_BASE=${TEST_PORT_BASE:-18080} \
         "$TEST_VENV/bin/pytest" -q -n "${PYTEST_WORKERS:-4}" --dist=worksteal -m "not slow") > "$LOG/server.txt" 2>&1; then
     pass "server: $(tail -1 "$LOG/server.txt")"
   else
