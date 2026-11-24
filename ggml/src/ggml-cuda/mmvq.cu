@@ -468,6 +468,13 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// RDNA2 rows that keep upstream's one wave and one row per block (bit-identical to upstream): NVFP4, and Q8_0
+// with short rows (small_k, set by the host for K <= 4096 on RDNA2). Faster there than the wide block, which
+// leaves most threads idle when a row has few blocks (Inkling-2 experts and attention, K = 1152..3072).
+static constexpr __host__ __device__ bool mmvq_rdna2_one_wave(ggml_type type, bool small_k) {
+    return type == GGML_TYPE_NVFP4 || (type == GGML_TYPE_Q8_0 && small_k);
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
@@ -621,6 +628,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         // with Qwen3.8-27B (see calc_rows_per_block for the paired row counts):
         //   2..4 (MTP, block 4):    nwarps 4 -> 2  = +6.3% on the batch-4 shape
         //   5..8 (DFlash, block 8): nwarps 2 -> 1  = +7.6% on the batch-8 shape
+        if (mmvq_rdna2_one_wave(type, small_k)) {
+            return 1;
+        }
         if (ncols_dst == 1) {
             return 4;
         }
@@ -651,6 +661,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
+        if (mmvq_rdna2_one_wave(type, small_k)) {
+            return 1;
+        }
         switch (ncols_dst) {
             case 1:
                 return small_k ? nwarps : 1;
@@ -1255,6 +1268,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+        if (table_id == MMVQ_PARAMETERS_RDNA2) {
+            return type == GGML_TYPE_Q8_0 && ncols_x <= 4096; // see mmvq_rdna2_one_wave
+        }
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
 
