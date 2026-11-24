@@ -778,7 +778,7 @@ static __global__ void rms_norm_mul_rope_f32(
         const float * freq_factors,
         const int64_t * row_indices, const int set_rows_stride,
         const bool is_neox,
-        const mrope_sections sections, const bool is_mrope, const bool is_imrope) {
+        const mrope_sections sections, const bool is_mrope, const bool is_imrope, const bool vec_reduce) {
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -799,9 +799,19 @@ static __global__ void rms_norm_mul_rope_f32(
 
             float tmp = 0.0f;
 
-            for (int col = tid; col < ncols; col += block_size) {
-                const float xi = xc[col];
-                tmp += xi * xi;
+            if (vec_reduce) {
+                // the partial sums of the vectorized RMS_NORM kernel (rms_norm_f32 with do_vec): thread t
+                // holds the squares of columns 4t..4t+3. Lanes past ncols/4 add zeros, so the block
+                // reduction gives that kernel's sum bit for bit, whatever its block size.
+                if (tid < ncols/4) {
+                    const float4 xs = ((const float4 *) xc)[tid];
+                    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                }
+            } else {
+                for (int col = tid; col < ncols; col += block_size) {
+                    const float xi = xc[col];
+                    tmp += xi * xi;
+                }
             }
 
             tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
@@ -899,8 +909,10 @@ static void rms_norm_mul_rope_cuda(
         const rope_corr_dims corr_dims,
         const float * freq_factors,
         const int64_t * row_indices, const int set_rows_stride,
-        const bool is_neox, const mrope_sections sections, const bool is_mrope, const bool is_imrope, cudaStream_t stream) {
+        const bool is_neox, const mrope_sections sections, const bool is_mrope, const bool is_imrope,
+        const bool vec_reduce, cudaStream_t stream) {
     GGML_ASSERT(ncols % 2 == 0);
+    GGML_ASSERT(!vec_reduce || (ncols % 4 == 0 && ncols/4 <= (ncols < 1024 ? 256 : 1024)));
 
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
 
@@ -919,13 +931,13 @@ static void rms_norm_mul_rope_cuda(
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
-                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope);
+                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce);
         } else {
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<256, true, D>, launch_params,
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
-                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope);
+                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce);
         }
     } else {
         const dim3 block_dims(1024, 1, 1);
@@ -935,13 +947,13 @@ static void rms_norm_mul_rope_cuda(
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
-                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope);
+                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce);
         } else {
             ggml_cuda_kernel_launch(rms_norm_mul_rope_f32<1024, true, D>, launch_params,
                 x, dst, ncols, nchannels, nsamples, s01, s02, s03, s1, s2, s3, eps, mul, mul_s01, mul_s02, mul_s03,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
                 n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
-                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope);
+                freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce);
         }
     }
 }
@@ -1022,20 +1034,30 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
 
     cudaStream_t stream = ctx.stream();
 
+    // Upstream fuses RMS_NORM -> MUL -> ROPE for the normal and neox modes only (with the scalar
+    // norm reduction this kernel uses). For multi-section rope it runs the fused RMS_NORM -> MUL
+    // kernel instead, which takes its vectorized path when the operands allow it: then reduce the
+    // way that path does, so the result stays bit-identical to upstream.
+    const int64_t ncols = x->ne[0];
+    const bool vec_reduce = is_mrope &&
+        ncols % 4 == 0 && ncols/4 <= (ncols < 1024 ? 256 : 1024) &&
+        (uintptr_t) mul->data % 16 == 0 && ggml_cuda_is_aligned(x, 16) &&
+        mul_src->ne[0] == ncols && ggml_cuda_is_aligned(mul_src, 16);
+
     if (dst_type == GGML_TYPE_F32) {
         rms_norm_mul_rope_cuda((const float *) x->data, (float *) dst_d,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
-            freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, stream);
+            freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce, stream);
     } else if (dst_type == GGML_TYPE_F16) {
         rms_norm_mul_rope_cuda((const float *) x->data, (half *) dst_d,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
-            freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, stream);
+            freq_factors, row_indices, set_rows_stride, is_neox, sections, is_mrope, is_imrope, vec_reduce, stream);
     } else {
         GGML_ABORT("fatal error");
     }
