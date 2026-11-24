@@ -37,7 +37,7 @@ LOG=$(mktemp -d "${TMPDIR:-/tmp}/llama-check.XXXXXX")
 
 # GPU kernels compared with the CPU backend: everything this model's graph uses, and the fork's
 # fused kernels. MUL_MAT is the gate for the matrix-multiply work (1297 cases).
-OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,L2_CLIP,SITU,LOOP_CTL,SSM_CONV_RESID,GATED_DELTA_NET,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
+OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,L2_CLIP,SITU,LOOP_CTL,SSM_CONV_RESID,MIX_PREP,GATED_DELTA_NET,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
 
 # C++ tests that need what this machine does not have:
 #   test-tokenizers-ggml-vocabs  the ggml-vocabs files (a separate download)
