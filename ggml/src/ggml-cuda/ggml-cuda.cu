@@ -5867,6 +5867,24 @@ static bool ggml_cuda_mmvq_group_next_reads(const ggml_tensor * next, const ggml
     return false;
 }
 
+// whether a GLU in the nodes after j reads t (the MUL_MAT at j) directly or through the MUL of its weight scale,
+// so that t may be part of a gate/up/GLU fusion (the longest pattern spans 11 nodes)
+static bool ggml_cuda_mmvq_group_feeds_glu(const ggml_cgraph * cgraph, const int j, const ggml_tensor * t) {
+    for (int k = j + 1; k < cgraph->n_nodes && k <= j + 11; ++k) {
+        const ggml_tensor * g = cgraph->nodes[k];
+        if (g->op != GGML_OP_GLU) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = g->src[s];
+            if (src && (src == t || (src->op == GGML_OP_MUL && src->src[0] == t))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -7096,7 +7114,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     !ggml_cuda_mmvq_group_supported(t, cc, true) || !ggml_cuda_mul_mat_takes_mmvq(*cuda_ctx, t)) {
                 break;
             }
-            if (j + 1 < cgraph->n_nodes && ggml_cuda_mmvq_group_next_reads(cgraph->nodes[j + 1], t)) {
+            if ((j + 1 < cgraph->n_nodes && ggml_cuda_mmvq_group_next_reads(cgraph->nodes[j + 1], t)) ||
+                    ggml_cuda_mmvq_group_feeds_glu(cgraph, j, t)) {
                 break;
             }
             members[n++] = t;
@@ -7608,6 +7627,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     // the reduction may read the ids of an elided GET_ROWS of the scales (ggml_cuda_match_moe_scale_gather)
                     if (match.expert_scale->op == GGML_OP_GET_ROWS) {
                         params->add_alloc_dep(params->user_data, match.expert_scale->src[1], match.dst);
+                        // and the scales under its REPEAT, when they are computed (weights are never reused)
+                        const ggml_tensor * rep = match.expert_scale->src[0];
+                        if (rep->op == GGML_OP_REPEAT && rep->src[0]->data == nullptr) {
+                            params->add_alloc_dep(params->user_data, rep->src[0], match.dst);
+                        }
                     }
                 }
                 i += match.node_count - 1;
