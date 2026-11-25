@@ -987,10 +987,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     };
 
 #if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
-    // NVFP4 (DP4A, no fusion): the weights of the next tile are loaded into registers during the dot products
-    constexpr bool prefetch_x = type == GGML_TYPE_NVFP4 && !has_fusion && ITER_K == MMQ_ITER_K &&
+    // NVFP4 (DP4A, no fusion, 32-wide warps): the weights of the next tile are loaded into registers during the dot products
+    constexpr bool prefetch_x = type == GGML_TYPE_NVFP4 && !has_fusion && ITER_K == MMQ_ITER_K && warp_size == 32 &&
         vec_dot == ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>;
-    static_assert(!prefetch_x || warp_size == 32, "the NVFP4 prefetch assumes 32-wide warps");
     ggml_cuda_mmq_nvfp4_regs<nwarps, I, fallback> x_regs;
     if constexpr (prefetch_x) {
         if (kb0_start < kb0_stop) {
