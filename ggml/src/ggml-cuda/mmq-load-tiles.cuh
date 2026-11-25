@@ -1779,6 +1779,66 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
     }
 }
 
+#if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+// ggml_cuda_mmq_load_tiles_nvfp4 (DP4A, no fusion) split in two: the global loads of a tile into registers,
+// issued before the dot products of the previous tile, and the decode into shared memory
+// nwarps, I: of the tile config
+template <int nwarps, int I, bool fallback> struct ggml_cuda_mmq_nvfp4_regs {
+    static constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4;
+    static constexpr int rows_per_warp   = 32 / threads_per_row; // DP4A: 32-wide warps (RDNA wave32, NVIDIA)
+    static constexpr int n_iter          = I / (rows_per_warp * nwarps);
+    static constexpr int nw              = sizeof(block_nvfp4) / sizeof(uint32_t);
+    static_assert(sizeof(block_nvfp4) % sizeof(uint32_t) == 0, "bad block_nvfp4 size");
+    static_assert(I % (rows_per_warp * nwarps) == 0, "bad tile shape");
+
+    uint32_t w[n_iter][nw];
+
+    __device__ __forceinline__ void fetch(const char * __restrict__ x, const int kb0, const int i_max, const int stride) {
+        const int kbx = threadIdx.x % threads_per_row;
+        const int row_in_warp = threadIdx.x / threads_per_row;
+#pragma unroll
+        for (int it = 0; it < n_iter; ++it) {
+            int i = it * rows_per_warp * nwarps + threadIdx.y * rows_per_warp + row_in_warp;
+            if constexpr (fallback) {
+                i = min(i, i_max);
+            }
+            const uint32_t * src = (const uint32_t *) (ggml_cuda_mmq_x_row<block_nvfp4, false>(x, nullptr, kb0, i, stride) + kbx);
+#pragma unroll
+            for (int l = 0; l < nw; ++l) {
+                w[it][l] = src[l];
+            }
+        }
+        GGML_UNUSED(i_max);
+    }
+
+    __device__ __forceinline__ void store(int * __restrict__ x_tile) const {
+        constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_NVFP4, I);
+        int   * x_qs = (int   *) x_tile;
+        float * x_df = (float *) (x_qs + txs.qs);
+
+        const int kbx = threadIdx.x % threads_per_row;
+        const int row_in_warp = threadIdx.x / threads_per_row;
+        const int kqs = 16 * kbx;
+        const int ksc = 4 * kbx;
+#pragma unroll
+        for (int it = 0; it < n_iter; ++it) {
+            const int i = it * rows_per_warp * nwarps + threadIdx.y * rows_per_warp + row_in_warp;
+            const uint8_t * d = (const uint8_t *) &w[it][0];
+#pragma unroll
+            for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
+                const int2 q0 = get_int_from_table_16(w[it][1 + 2 * sub + 0], kvalues_mxfp4);
+                const int2 q1 = get_int_from_table_16(w[it][1 + 2 * sub + 1], kvalues_mxfp4);
+                x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 0] = q0.x;
+                x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 1] = q1.x;
+                x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 2] = q0.y;
+                x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kqs + 4 * sub + 3] = q1.y;
+                x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(d[sub]);
+            }
+        }
+    }
+};
+#endif // !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4_nvfp4(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();

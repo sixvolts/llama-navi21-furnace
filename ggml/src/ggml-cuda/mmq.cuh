@@ -986,8 +986,30 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         }
     };
 
+#if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+    // NVFP4 (DP4A, no fusion): the weights of the next tile are loaded into registers during the dot products
+    constexpr bool prefetch_x = type == GGML_TYPE_NVFP4 && !has_fusion && ITER_K == MMQ_ITER_K &&
+        vec_dot == ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>;
+    static_assert(!prefetch_x || warp_size == 32, "the NVFP4 prefetch assumes 32-wide warps");
+    ggml_cuda_mmq_nvfp4_regs<nwarps, I, fallback> x_regs;
+    if constexpr (prefetch_x) {
+        if (kb0_start < kb0_stop) {
+            x_regs.fetch(x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
+        }
+    }
+#else
+    constexpr bool prefetch_x = false;
+#endif // !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+#if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+        if constexpr (prefetch_x) {
+            x_regs.store(tile_x);
+        } else
+#endif
+        {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -999,6 +1021,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         }
 
         __syncthreads();
+
+#if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+        if constexpr (prefetch_x) {
+            if (kb0 + blocks_per_iter < kb0_stop) {
+                x_regs.fetch(x, offset_x + kb0 + blocks_per_iter, tile_x_i_max, stride_row_x);
+            }
+        }
+#endif
 
         vec_dot_jsup(tile_x, tile_y, sum, 0);
 
