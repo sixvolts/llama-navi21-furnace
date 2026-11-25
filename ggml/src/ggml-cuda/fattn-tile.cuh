@@ -1306,8 +1306,9 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     // some wide-column kernels still fail the occupancy query and abort, so cap cols_per_block:
     //   D=512 (Gemma global attention): the ncols2<=2 kernels are not instantiated for
     //     DV=512, so cap cols_per_block<=8 to keep the accumulator set in registers.
-    //   D=128: cols_per_block 16/32/64 need 33-43 KB LDS; cap to <=8 (with ncols2<=2 from
-    //     switch_ncols2).
+    //   D=128: cols_per_block 64 is skipped and 16 is slower than 8, so batches use 32 (with ncols2<=2
+    //     from switch_ncols2) or <=8. 32 runs fine now that launch_fattn computes RDNA2 occupancy:
+    //     Inkling full attention at 16k (24 Q heads, 8 K/V heads, 512 tokens) 11.9 -> 7.3 ms.
     //   D=576/DV=512 (DeepSeek MLA): cols_per_block=32 (kernel <512,8,4>) fails; cap to <=16.
     //   D=256 MHA/odd GQA (ncols2==1): <256,32,1> fails; cap to <=8. The GQA ncols2>=2 path
     //     keeps its working cols_per_block=32 (<256,16,2>) tile.
@@ -1336,7 +1337,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     if constexpr (DKQ <= 256)
 #endif // GGML_USE_HIP
     {
-        if (!rdna512 && !rdna_d128 && !rdna576 && !rdna256_mha && Q->ne[1] > 16/ncols2) {
+        if (!rdna512 && !rdna576 && !rdna256_mha && Q->ne[1] > 16/ncols2) {
             constexpr int cols_per_block = 32;
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
