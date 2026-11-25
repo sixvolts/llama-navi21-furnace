@@ -973,6 +973,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+    // the DP4A dot products of the columns past tile_y_j_sup (padding of a partial tile) are skipped;
+    // with fixup the partial sums of all J columns are written, so all are computed
+    const int j_sup_dot = fixup ? J : tile_y_j_sup;
+    auto vec_dot_jsup = [&](const int * tx, const int * ty, float * s, const int k00) {
+        if constexpr (vec_dot == ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a_jsup<type, J, fallback>(tx, ty, s, k00, j_sup_dot);
+        } else if constexpr (vec_dot == ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a_jsup<type, J, fallback>(tx, ty, s, k00, j_sup_dot);
+        } else {
+            vec_dot(tx, ty, s, k00);
+        }
+    };
+
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
@@ -987,7 +1000,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        vec_dot_jsup(tile_x, tile_y, sum, 0);
 
         __syncthreads();
 
@@ -1003,7 +1016,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        vec_dot_jsup(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
     }

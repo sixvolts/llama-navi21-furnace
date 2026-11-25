@@ -254,6 +254,12 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+
+            // RDNA2 (DP4A): the dot products of a partial tile's padding columns are skipped, so the tile width
+            // is sized for the busiest expert (at most ne12 columns), not the mean
+            if (GGML_CUDA_CC_IS_RDNA2(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0)) {
+                ncols_opt = ne12;
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
