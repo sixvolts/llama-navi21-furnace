@@ -1834,14 +1834,15 @@ bool ggml_cuda_mmvq_group_supported(const ggml_tensor * dst, const int cc, const
     const ggml_tensor * src1 = dst->src[1];
     if (!GGML_CUDA_CC_IS_RDNA2(cc) || dst->op != GGML_OP_MUL_MAT || src0->op != GGML_OP_NONE || !mmvq_group_type(src0->type) ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
-            src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[1] > INT32_MAX || !src0->buffer ||
+            src0->ne[1] > INT32_MAX || !src0->buffer ||
             ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
+    // everything that can depend on the batch is checked below, so the reorder is the same for every batch
     if (!batch_checks) {
         return true;
     }
-    return src1->nb[0] == sizeof(float) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+    return src1->ne[2] == 1 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
         src1->ne[1] >= 1 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !ggml_cuda_rowpack_applicable(src0, nullptr, false, src1->ne[1], cc);
 }
 
