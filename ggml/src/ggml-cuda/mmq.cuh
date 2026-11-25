@@ -1001,54 +1001,90 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr bool prefetch_x = false;
 #endif // !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
 
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
 #if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
-        if constexpr (prefetch_x) {
-            x_regs.store(tile_x);
-        } else
-#endif
-        {
-            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        }
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+    if constexpr (prefetch_x) {
+        // the y halves are prefetched the same way, each during the dot products of the previous half
+        constexpr int ny = (J * MMQ_TILE_Y_K + nwarps * warp_size - 1) / (nwarps * warp_size);
+        int y_regs[ny];
+        auto y_fetch = [&](const int * by0) {
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
+            for (int n = 0; n < ny; ++n) {
+                y_regs[n] = by0[n * nwarps * warp_size + threadIdx.y*warp_size + threadIdx.x];
             }
+        };
+        auto y_store = [&]() {
+#pragma unroll
+            for (int n = 0; n < ny; ++n) {
+                tile_y[n * nwarps * warp_size + threadIdx.y*warp_size + threadIdx.x] = y_regs[n];
+            }
+        };
+        if (kb0_start < kb0_stop) {
+            y_fetch(y + ncols_y * (kb0_start * qk / ne_block) * sz);
         }
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            x_regs.store(tile_x);
+            y_store();
 
-        __syncthreads();
+            __syncthreads();
 
-#if !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
-        if constexpr (prefetch_x) {
             if (kb0 + blocks_per_iter < kb0_stop) {
                 x_regs.fetch(x, offset_x + kb0 + blocks_per_iter, tile_x_i_max, stride_row_x);
             }
-        }
-#endif
+            y_fetch(y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
 
-        vec_dot_jsup(tile_x, tile_y, sum, 0);
+            vec_dot_jsup(tile_x, tile_y, sum, 0);
 
-        __syncthreads();
+            __syncthreads();
 
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+            y_store();
 
-                tile_y[l] = by0[l];
+            __syncthreads();
+
+            if (kb0 + blocks_per_iter < kb0_stop) {
+                y_fetch(y + ncols_y * ((kb0 + blocks_per_iter) * qk / ne_block) * sz);
             }
+
+            vec_dot_jsup(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+            __syncthreads();
         }
+    } else
+#endif // !(defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE))
+    {
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            {
+                const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+    #pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-        __syncthreads();
+                    tile_y[l] = by0[l];
+                }
+            }
 
-        vec_dot_jsup(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+            __syncthreads();
 
-        __syncthreads();
+            vec_dot_jsup(tile_x, tile_y, sum, 0);
+
+            __syncthreads();
+
+            {
+                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+    #pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                    tile_y[l] = by0[l];
+                }
+            }
+
+            __syncthreads();
+
+            vec_dot_jsup(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+            __syncthreads();
+        }
     }
 
     if (fixup) {
