@@ -876,8 +876,10 @@ static void ggml_cuda_norm_q8_1_register(ggml_backend_cuda_context & ctx, const 
     ctx.q8_1_cache.insert(ggml_cuda_q8_1_cache_key(out, out->data, GGML_PAD(out->ne[0], MATRIX_ROW_PADDING), ctx.curr_stream_no), std::move(owned));
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_tensor * mm) {
-    const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_tensor * mm,
+        const ggml_tensor * x) {
+    const ggml_tensor * rms_norm_src = x ? x : dst->src[0];
+    GGML_ASSERT(!x || ggml_are_same_shape(x, dst->src[0]));
     float eps = 0.0f;
 
     memcpy(&eps, dst->op_params, sizeof(float));
