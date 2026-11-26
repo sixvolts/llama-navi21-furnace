@@ -262,7 +262,9 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
                 }
             } else if (a.out_order == 2) {
                 // rocBLAS gemvt_warp_reduce: thread s < S holds fma(A[s], x[s], 0), the others 0, then the 32-lane
-                // shuffle-down reduction (the lanes past 8 only ever add zeros); checked against hipBLAS for 2..8 tokens
+                // shuffle-down reduction (the lanes past 8 only ever add zeros); checked against hipBLAS for 2..8 tokens.
+                // The fma keeps each product rounded on its own (a plain product could be contracted into the tree),
+                // the clamped index only keeps the array access constant
                 float lanes[8];
 #pragma unroll
                 for (int l = 0; l < 8; ++l) {

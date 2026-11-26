@@ -5171,6 +5171,22 @@ static bool ggml_cuda_loop_ctl_group_off() {
     return off;
 }
 
+// whether the cuBLAS F32 GEMMs compute in F32: GGML_CUDA_CUBLAS_COMPUTE_TYPE can force F16/BF16 compute
+static bool ggml_cuda_cublas_f32() {
+    static const bool f32 = [] {
+        const char * env = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        if (env == nullptr) {
+            return true;
+        }
+        std::string v = env;
+        for (char & c : v) {
+            c = std::tolower(c);
+        }
+        return v == "f32" || v == "fp32" || v == "auto";
+    }();
+    return f32;
+}
+
 // after a matched mix prep (CONCAT chain -> RMS_NORM -> CONT(TRANSPOSE)) at index last:
 // [REPEAT(query)] -> MUL_MAT(norm, queries) -> SOFT_MAX -> MUL_MAT(trans, probs); returns the index of the
 // last MUL_MAT or -1
@@ -5227,7 +5243,7 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
         }
     }
     // the kernels upstream would launch: mul_mat_vec_f for the scores; for the output mul_mat_vec_f with one
-    // warp for even S, else the BLAS GEMM, replayed as a sequential fma (checked by the inkling2 gate)
+    // warp for even S, else the BLAS GEMM, replayed in the order hipBLAS/rocBLAS sums (see out_order)
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     if (!ggml_cuda_should_use_mmvf(norm, cc, warp_size, nq)) {
         return -1;
@@ -5242,18 +5258,25 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
             return -1;
         }
     } else {
-        // only where the replay was checked bit for bit against hipBLAS/rocBLAS on gfx1030, for the inkling2 state counts:
-        // one token is a cublasSgemm (sequential fma), 2..8 tokens a strided batched GEMM that rocBLAS runs as
-        // gemvt_warp_reduce (a product per lane, then the shuffle tree); from 9 tokens it takes another kernel
+        // only where the replay was checked bit for bit against hipBLAS/rocBLAS (the inkling2 state counts, F32 BLAS):
+        // one token is a cublasSgemm (sequential fma). 2..8 tokens with one query are a strided batched GEMM that
+        // rocBLAS 7.1 runs as gemvt_warp_reduce on gfx10 (a product per lane, then the shuffle tree; checked on
+        // gfx1030 with ~/tmp/inkling/rocblas-gemvt-check.cpp style harnesses); with more tokens or queries, other
+        // rocBLAS versions or archs, another kernel may run
 #ifdef GGML_USE_HIP
-        static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
-        if (no_seq || (S != 3 && S != 5) || T > 8 || !GGML_CUDA_CC_IS_RDNA2(cc) ||
+        static const bool odd_off = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
+        if (odd_off || (S != 3 && S != 5) || !ggml_cuda_cublas_f32() ||
                 ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
             return -1;
         }
-        // (the gemv order with one query only: with more rocBLAS runs a GEMM)
-        if (T > 1 && nq != 1) {
+        if (T > 1) {
+#if HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 1
+            if (T > 8 || nq != 1 || !GGML_CUDA_CC_IS_RDNA2(cc)) {
+                return -1;
+            }
+#else
             return -1;
+#endif // HIP_VERSION_MAJOR == 7 && HIP_VERSION_MINOR == 1
         }
         out_order = T == 1 ? 1 : 2;
 #else
@@ -5819,19 +5842,7 @@ static bool ggml_cuda_match_rel_bias_gemm(const ggml_cgraph * cgraph, const int 
             (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
-    // cuBLAS in F32 only: GGML_CUDA_CUBLAS_COMPUTE_TYPE can force an F32 src0 to F16/BF16 compute
-    static const bool cublas_f32 = [] {
-        const char * env = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
-        if (env == nullptr) {
-            return true;
-        }
-        std::string v = env;
-        for (char & c : v) {
-            c = std::tolower(c);
-        }
-        return v == "f32" || v == "fp32" || v == "auto";
-    }();
-    if (!cublas_f32) {
+    if (!ggml_cuda_cublas_f32()) {
         return false;
     }
     // the dispatch of ggml_cuda_mul_mat for F32 src0: MMVF, MMF or cuBLAS (the quantized paths do not apply)
