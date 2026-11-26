@@ -749,8 +749,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-// the kernel body; row0 is the first row of the block
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters>
+// the kernel body; row0 is the first row of the block. scale_only: of the fusions only the NVFP4 x_scale (the
+// per-expert scale of a MoE down), the other paths compiled out
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k, bool halve_iters, bool scale_only = false>
 static __device__ __forceinline__ void mul_mat_vec_q_impl(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device & fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -777,7 +778,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
-    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+    const bool shared_expert = has_fusion && !scale_only && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
     if (shared_expert) {
         vx = fusion.shared_up;
@@ -810,7 +811,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
     ggml_glu_op active_glu;
     float glu_limit = 0.0f;
 
-    if constexpr (has_fusion) {
+    if constexpr (has_fusion && !scale_only) {
         use_gate      = fusion.gate      != nullptr;
         use_bias      = fusion.x_bias    != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
@@ -825,6 +826,9 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
             x_scale        = (const float *) fusion.x_scale;
             gate_scale     = (const float *) fusion.gate_scale;
         }
+    } else if constexpr (has_fusion && type == GGML_TYPE_NVFP4) {
+        use_scale = true;
+        x_scale   = (const float *) fusion.x_scale;
     }
 
 
@@ -1003,7 +1007,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
     }
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool scale_only = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -1014,7 +1018,7 @@ static __global__ void mul_mat_vec_q(
         const uint32_t ids_stride) {
     constexpr int nwarps = calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, get_device_table_id(), small_k, nwarps);
-    mul_mat_vec_q_impl<type, ncols_dst, has_fusion, small_k, halve_iters>(
+    mul_mat_vec_q_impl<type, ncols_dst, has_fusion, small_k, halve_iters, scale_only>(
         vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
         stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, rows_per_cuda_block*blockIdx.x);
@@ -1223,6 +1227,19 @@ static void mul_mat_vec_q_switch_fusion(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     if constexpr (c_ncols_dst == 1) {
+        // only the NVFP4 per-expert scale (the MoE down of the inkling2 experts): the lean variant
+        if constexpr (type == GGML_TYPE_NVFP4) {
+            const bool scale_only = fusion.x_scale != nullptr && fusion.gate == nullptr && fusion.x_bias == nullptr &&
+                fusion.gate_bias == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr;
+            if (scale_only) {
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, true>, launch_params,
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+                return;
+            }
+        }
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
