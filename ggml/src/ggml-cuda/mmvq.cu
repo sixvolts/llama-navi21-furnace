@@ -759,6 +759,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride, const int row0) {
+    static_assert(!scale_only || (has_fusion && type == GGML_TYPE_NVFP4 && ncols_dst == 1), "scale_only: the NVFP4 x_scale fusion");
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -918,7 +919,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
     }
 
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
-    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && !scale_only && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
     if (threadIdx.y > 0) {
 #pragma unroll
@@ -1227,7 +1228,7 @@ static void mul_mat_vec_q_switch_fusion(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     if constexpr (c_ncols_dst == 1) {
-        // only the NVFP4 per-expert scale (the MoE down of the inkling2 experts): the lean variant
+        // of the fusions only the NVFP4 x_scale (the per-expert scale of a MoE down, or a per-tensor scale): the lean variant
         if constexpr (type == GGML_TYPE_NVFP4) {
             const bool scale_only = fusion.x_scale != nullptr && fusion.gate == nullptr && fusion.x_bias == nullptr &&
                 fusion.gate_bias == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr;
