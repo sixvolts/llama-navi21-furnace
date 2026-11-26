@@ -578,8 +578,7 @@ static void rms_norm_f32_dispatch(
             && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
     }
 
-    // the q8_1 epilogue wants whole q8_1 blocks per warp-aligned lane group; its buffer is only
-    // handed out for rows that are a multiple of MATRIX_ROW_PADDING
+    // the q8_1 epilogue wants whole q8_1 blocks per warp-aligned lane group of 4 values per lane
     GGML_ASSERT(yq == nullptr || ncols % (4*QK8_1) == 0);
 
     const int n4 = ncols / 4;

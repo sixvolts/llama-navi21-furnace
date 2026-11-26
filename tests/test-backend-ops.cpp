@@ -4390,6 +4390,102 @@ struct test_situ : public test_case {
     }
 };
 
+// a producer with a q8_1 epilogue (RMS_NORM+MUL, SITU, UNARY+MUL) feeding a quantized MUL_MAT or MUL_MAT_ID:
+// the matmul reads the producer's q8_1 instead of quantizing its F32 input (padded rows, MoE inputs)
+struct test_q8_1_epilogue : public test_case {
+    enum mode_t { NORM_MM, NORM_MMID, SITU_MMID, GATE_MM };
+    const int     mode;
+    const int64_t n;      // the producer's row length
+    const int64_t n_tok;
+    const ggml_unary_op uop;
+
+    static constexpr int64_t n_out    = 64;
+    static constexpr int64_t n_expert = 16;
+    static constexpr int64_t n_used   = 8;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q8_1_EPILOGUE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(mode, n, n_tok, uop);
+    }
+
+    test_q8_1_epilogue(int mode = NORM_MM, int64_t n = 2304, int64_t n_tok = 1, ggml_unary_op uop = GGML_UNARY_OP_SIGMOID)
+        : mode(mode), n(n), n_tok(n_tok), uop(uop) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (mode == NORM_MM || mode == NORM_MMID) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_set_name(x, "x");
+            ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+            if (mode == NORM_MM) {
+                ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n, n_out);
+                ggml_tensor * out = ggml_mul_mat(ctx, wq, cur);
+                ggml_set_name(out, "out");
+                return out;
+            }
+            // an F32 router between the norm and the experts, as in build_moe_ffn
+            ggml_tensor * wr  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_expert);
+            ggml_tensor * r   = ggml_mul_mat(ctx, wr, cur);
+            ggml_tensor * wq  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, n, n_out, n_expert);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * e   = ggml_mul_mat_id(ctx, wq, ggml_reshape_3d(ctx, cur, n, 1, n_tok), ids);
+            ggml_tensor * r8  = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, r, n_used, n_tok, r->nb[1], 0)), 1, n_used, n_tok);
+            ggml_tensor * out = ggml_add(ctx, ggml_sum_rows(ctx, e), r8);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        if (mode == SITU_MMID) {
+            ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n, n_used, n_tok);
+            ggml_set_name(gu, "gate_up");
+            ggml_tensor * g = ggml_view_3d(ctx, gu, n, n_used, n_tok, gu->nb[1], gu->nb[2], 0);
+            ggml_tensor * u = ggml_view_3d(ctx, gu, n, n_used, n_tok, gu->nb[1], gu->nb[2], n*ggml_element_size(gu));
+            ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 0.25f)), 4.0f);
+            act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
+            u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 0.04f)), 25.0f);
+            ggml_tensor * h   = ggml_mul(ctx, act, u);
+            ggml_tensor * wd  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, n, n_out, n_expert);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * out = ggml_mul_mat_id(ctx, wd, h, ids);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+        ggml_tensor * cur = ggml_mul(ctx, a, ggml_unary(ctx, g, uop));
+        ggml_tensor * wq  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n, n_out);
+        ggml_tensor * out = ggml_mul_mat(ctx, wq, cur);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(4321);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                // distinct experts per token
+                for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                    std::vector<int32_t> perm(n_expert);
+                    for (int i = 0; i < n_expert; ++i) {
+                        perm[i] = i;
+                    }
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    ggml_backend_tensor_set(t, perm.data(), r*t->nb[1], t->ne[0]*sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // inkling2_loop controller: (cur - tanh(Wf x)*cur) + tanh(Wg x)*msg
 struct test_loop_ctl : public test_case {
     const int64_t n_embd;
@@ -12837,6 +12933,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tok : {1, 5, 64}) {
         test_cases.emplace_back(new test_situ({ 1152, 8, n_tok }));
+        for (int64_t n : { 128, 1152, 2304, 2560 }) {
+            test_cases.emplace_back(new test_q8_1_epilogue(test_q8_1_epilogue::NORM_MM, n, n_tok));
+            test_cases.emplace_back(new test_q8_1_epilogue(test_q8_1_epilogue::NORM_MMID, n, n_tok));
+            test_cases.emplace_back(new test_q8_1_epilogue(test_q8_1_epilogue::SITU_MMID, n, n_tok));
+            for (ggml_unary_op uop : { GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SILU, GGML_UNARY_OP_SOFTPLUS }) {
+                test_cases.emplace_back(new test_q8_1_epilogue(test_q8_1_epilogue::GATE_MM, n, n_tok, uop));
+            }
+        }
         test_cases.emplace_back(new test_situ({ 100, 3, n_tok }, 2.0f, 7.0f));
     }
     for (int64_t n_tok : {1, 4, 33}) {

@@ -46,12 +46,13 @@ static __device__ __forceinline__ void ggml_cuda_q8_1_zero_tail(block_q8_1 * yq,
 // a multiple of align (a multiple of QK8_1, the producer's lane grouping)
 static inline block_q8_1 * ggml_cuda_q8_1_prefill_buffer(ggml_backend_cuda_context & ctx, const ggml_tensor * out,
         const ggml_tensor * mm, const int64_t align, std::unique_ptr<ggml_cuda_pool_alloc<char>> & owned) {
+    GGML_ASSERT(align % QK8_1 == 0);
     if (mm == nullptr) {
         return nullptr;
     }
     const ggml_tensor * src1 = mm->src[1];
     const int64_t ne10_padded = GGML_PAD(out->ne[0], MATRIX_ROW_PADDING);
-    if (!ggml_is_contiguous(out) || out->type != GGML_TYPE_F32 || out->ne[0] % align != 0 || align % QK8_1 != 0 ||
+    if (!ggml_is_contiguous(out) || out->type != GGML_TYPE_F32 || out->ne[0] % align != 0 ||
             src1->data != out->data || src1->ne[0] != out->ne[0] || !ggml_is_contiguous(src1) ||
             ggml_nelements(src1) != ggml_nelements(out)) {
         return nullptr;
