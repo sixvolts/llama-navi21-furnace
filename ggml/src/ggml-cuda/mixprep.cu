@@ -5,11 +5,16 @@
 // one block per (token, state): normalizes the state with the reduction of rms_norm_f32 (vector or
 // scalar path, as upstream would launch it) and writes it to each layout
 template <bool vec>
-static __global__ void mix_prep_f32(const ggml_cuda_mix_prep_srcs srcs, float * __restrict__ dst, float * __restrict__ dst_t,
-        const int ncols, const int nstates, const float eps) {
+static __global__ void mix_prep_f32(const ggml_cuda_mix_prep_group grp, const int ncols, const int nstates) {
     const int t   = blockIdx.x;
     const int j   = blockIdx.y;
     const int tid = threadIdx.x;
+
+    // blockIdx.z: the member of a grouped launch
+    const ggml_cuda_mix_prep_srcs & srcs = grp.srcs[blockIdx.z];
+    float * __restrict__ dst   = grp.norm[blockIdx.z];
+    float * __restrict__ dst_t = grp.trans[blockIdx.z];
+    const float eps = grp.eps[blockIdx.z];
 
     const float * x = srcs.ptr[j] + (int64_t) t*srcs.stride[j];
     float * d = dst + ((int64_t) t*nstates + j)*ncols;
@@ -54,16 +59,30 @@ static __global__ void mix_prep_f32(const ggml_cuda_mix_prep_srcs srcs, float * 
     }
 }
 
-void ggml_cuda_op_mix_prep(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_prep_args & a) {
-    const dim3 grid(a.ntok, a.nstates, 1);
+void ggml_cuda_op_mix_prep_group(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_prep_args * args, const int n) {
+    GGML_ASSERT(n >= 1 && n <= GGML_CUDA_MIX_PREP_GROUP_MAX);
+    const ggml_cuda_mix_prep_args & a = args[0];
+    ggml_cuda_mix_prep_group g = {};
+    for (int k = 0; k < n; ++k) {
+        GGML_ASSERT(args[k].ncols == a.ncols && args[k].nstates == a.nstates && args[k].ntok == a.ntok && args[k].vec == a.vec);
+        g.srcs[k]  = args[k].srcs;
+        g.norm[k]  = args[k].norm;
+        g.trans[k] = args[k].trans;
+        g.eps[k]   = args[k].eps;
+    }
+    const dim3 grid(a.ntok, a.nstates, n);
     cudaStream_t stream = ctx.stream();
     if (a.vec) {
-        mix_prep_f32<true><<<grid, 1024, 32*sizeof(float), stream>>>(a.srcs, a.norm, a.trans, a.ncols, a.nstates, a.eps);
+        mix_prep_f32<true><<<grid, 1024, 32*sizeof(float), stream>>>(g, a.ncols, a.nstates);
     } else {
         const int block = a.ncols < 1024 ? 256 : 1024;
-        mix_prep_f32<false><<<grid, block, 32*sizeof(float), stream>>>(a.srcs, a.norm, a.trans, a.ncols, a.nstates, a.eps);
+        mix_prep_f32<false><<<grid, block, 32*sizeof(float), stream>>>(g, a.ncols, a.nstates);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_mix_prep(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_prep_args & a) {
+    ggml_cuda_op_mix_prep_group(ctx, &a, 1);
 }
 
 // one 1024-thread block per token. The score matmul runs as 1024/score_block groups, each doing what one

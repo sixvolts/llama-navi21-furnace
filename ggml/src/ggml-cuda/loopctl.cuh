@@ -27,4 +27,8 @@ struct ggml_cuda_loop_ctl_mm_args {
     int64_t gate_stride = 0;      // floats per token
 };
 
-void ggml_cuda_op_loop_ctl_mm(ggml_backend_cuda_context & ctx, const ggml_cuda_loop_ctl_mm_args & args);
+// the Q, K and V controllers of a loop pass, grouped by the graph reorder
+#define GGML_CUDA_LOOP_CTL_GROUP_MAX 3
+
+// n <= GGML_CUDA_LOOP_CTL_GROUP_MAX tails of the same K, E and T in one launch
+void ggml_cuda_op_loop_ctl_mm(ggml_backend_cuda_context & ctx, const ggml_cuda_loop_ctl_mm_args * args, int n);

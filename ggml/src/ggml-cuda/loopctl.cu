@@ -41,9 +41,14 @@ void ggml_cuda_op_loop_ctl_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_
     CUDA_CHECK(cudaGetLastError());
 }
 
-// one warp per output row: the dot products are those of mul_mat_vec_f<float, float, T, 32>
+struct ggml_cuda_loop_ctl_mm_group {
+    ggml_cuda_loop_ctl_mm_args a[GGML_CUDA_LOOP_CTL_GROUP_MAX];
+};
+
+// one warp per output row, blockIdx.y the member: the dot products are those of mul_mat_vec_f<float, float, T, 32>
 template <int T>
-static __global__ void loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_args a) {
+static __global__ void loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_group grp) {
+    const ggml_cuda_loop_ctl_mm_args & a = grp.a[blockIdx.y];
     const int row  = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (row >= a.E) {
@@ -85,21 +90,28 @@ static __global__ void loop_ctl_mm_f32(const ggml_cuda_loop_ctl_mm_args a) {
     loop_ctl_mix_one(f, g, a.cur, a.msg, a.dst, i);
 }
 
-void ggml_cuda_op_loop_ctl_mm(ggml_backend_cuda_context & ctx, const ggml_cuda_loop_ctl_mm_args & a) {
+void ggml_cuda_op_loop_ctl_mm(ggml_backend_cuda_context & ctx, const ggml_cuda_loop_ctl_mm_args * args, const int n) {
+    GGML_ASSERT(n >= 1 && n <= GGML_CUDA_LOOP_CTL_GROUP_MAX);
+    const ggml_cuda_loop_ctl_mm_args & a = args[0];
     GGML_ASSERT(a.K % 2 == 0 && a.T >= 1 && a.T <= 8 && WARP_SIZE == 32);
+    ggml_cuda_loop_ctl_mm_group g = {};
+    for (int k = 0; k < n; ++k) {
+        GGML_ASSERT(args[k].K == a.K && args[k].E == a.E && args[k].T == a.T);
+        g.a[k] = args[k];
+    }
     const int rows_per_block = 8;
-    const dim3 grid((a.E + rows_per_block - 1)/rows_per_block, 1, 1);
+    const dim3 grid((a.E + rows_per_block - 1)/rows_per_block, n, 1);
     const dim3 block(rows_per_block*WARP_SIZE, 1, 1);
     cudaStream_t stream = ctx.stream();
     switch (a.T) {
-        case 1: loop_ctl_mm_f32<1><<<grid, block, 0, stream>>>(a); break;
-        case 2: loop_ctl_mm_f32<2><<<grid, block, 0, stream>>>(a); break;
-        case 3: loop_ctl_mm_f32<3><<<grid, block, 0, stream>>>(a); break;
-        case 4: loop_ctl_mm_f32<4><<<grid, block, 0, stream>>>(a); break;
-        case 5: loop_ctl_mm_f32<5><<<grid, block, 0, stream>>>(a); break;
-        case 6: loop_ctl_mm_f32<6><<<grid, block, 0, stream>>>(a); break;
-        case 7: loop_ctl_mm_f32<7><<<grid, block, 0, stream>>>(a); break;
-        case 8: loop_ctl_mm_f32<8><<<grid, block, 0, stream>>>(a); break;
+        case 1: loop_ctl_mm_f32<1><<<grid, block, 0, stream>>>(g); break;
+        case 2: loop_ctl_mm_f32<2><<<grid, block, 0, stream>>>(g); break;
+        case 3: loop_ctl_mm_f32<3><<<grid, block, 0, stream>>>(g); break;
+        case 4: loop_ctl_mm_f32<4><<<grid, block, 0, stream>>>(g); break;
+        case 5: loop_ctl_mm_f32<5><<<grid, block, 0, stream>>>(g); break;
+        case 6: loop_ctl_mm_f32<6><<<grid, block, 0, stream>>>(g); break;
+        case 7: loop_ctl_mm_f32<7><<<grid, block, 0, stream>>>(g); break;
+        case 8: loop_ctl_mm_f32<8><<<grid, block, 0, stream>>>(g); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }

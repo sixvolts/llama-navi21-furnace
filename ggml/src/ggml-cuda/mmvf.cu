@@ -508,6 +508,76 @@ static __global__ void mul_mat_vec_bf16_warp_rows(
 }
 #endif // defined(GGML_USE_HIP)
 
+struct ggml_cuda_mmvf_group_args {
+    const float * x[GGML_CUDA_MMVF_GROUP_MAX];
+    const float * y[GGML_CUDA_MMVF_GROUP_MAX];
+    float       * dst[GGML_CUDA_MMVF_GROUP_MAX];
+};
+
+// mul_mat_vec_f<float, float, ncols_dst, block_size> without fusion, ids, channels or samples, for member
+// blockIdx.y: the same loop, butterfly and cross-warp reduction, so the same sums
+template <int ncols_dst, int block_size>
+static __global__ void mul_mat_vec_f32_group(const ggml_cuda_mmvf_group_args g, const int ncols2, const int stride_row,
+        const int stride_col_y2, const int stride_col_dst) {
+    const int row = blockIdx.x;
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    const float * GGML_CUDA_RESTRICT x   = g.x[m] + row*stride_row;
+    const float * GGML_CUDA_RESTRICT y   = g.y[m];
+    float       * GGML_CUDA_RESTRICT dst = g.dst[m];
+
+    extern __shared__ char data_mmv[];
+    float * buf_iw = (float *) data_mmv;
+
+    if (block_size > warp_size) {
+        if (tid < warp_size) {
+            buf_iw[tid] = 0.0f;
+        }
+        __syncthreads();
+    }
+
+    float sumf[ncols_dst] = {0.0f};
+
+    const float2 * y2 = (const float2 *) y;
+    const float2 * x2 = (const float2 *) x;
+    for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const float2 tmpx = x2[col2];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float2 tmpy = y2[j*stride_col_y2 + col2];
+            ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+
+        if (block_size > warp_size) {
+            buf_iw[tid/warp_size] = sumf[j];
+            __syncthreads();
+            if (tid < warp_size) {
+                sumf[j] = buf_iw[tid];
+                sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            }
+
+            if (j < ncols_dst) {
+                __syncthreads();
+            }
+        }
+    }
+
+    if (tid >= ncols_dst) {
+        return;
+    }
+
+    dst[tid*stride_col_dst + row] = sumf[tid];
+}
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1068,4 +1138,79 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
         default:
             return false;
     }
+}
+
+bool ggml_cuda_mul_mat_vec_f_group_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src0->ne[0] % 2 == 0 &&
+        src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        (src0->nb[1] / sizeof(float)) % 2 == 0 && (src1->nb[1] / sizeof(float)) % 2 == 0 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= MMVF_MAX_BATCH_SIZE && src0->ne[1] <= INT32_MAX && src0->ne[0] <= INT32_MAX;
+}
+
+template <int ncols_dst>
+static void mul_mat_vec_f32_group_switch_block(const ggml_cuda_mmvf_group_args & g, const int n, const int64_t ncols, const int64_t nrows,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst, const int block_size, const int warp_size,
+        cudaStream_t stream) {
+    const dim3 block_nums(nrows, n, 1);
+    const dim3 block_dims(block_size, 1, 1);
+    const int nbytes_shared = warp_size*sizeof(float);
+    switch (block_size) {
+#define MMVF_GROUP_CASE(B) case B: mul_mat_vec_f32_group<ncols_dst, B><<<block_nums, block_dims, nbytes_shared, stream>>>( \
+            g, ncols/2, stride_row, stride_col_y/2, stride_col_dst); break;
+        MMVF_GROUP_CASE(32) MMVF_GROUP_CASE(64) MMVF_GROUP_CASE(96) MMVF_GROUP_CASE(128)
+        MMVF_GROUP_CASE(160) MMVF_GROUP_CASE(192) MMVF_GROUP_CASE(224) MMVF_GROUP_CASE(256)
+#undef MMVF_GROUP_CASE
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_cuda_mul_mat_vec_f_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
+    GGML_ASSERT(n >= 1 && n <= GGML_CUDA_MMVF_GROUP_MAX);
+    const ggml_tensor * src0 = dst[0]->src[0];
+    const ggml_tensor * src1 = dst[0]->src[1];
+    ggml_cuda_mmvf_group_args g = {};
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * x = dst[k]->src[0];
+        const ggml_tensor * y = dst[k]->src[1];
+        GGML_ASSERT(ggml_cuda_mul_mat_vec_f_group_supported(dst[k]));
+        GGML_ASSERT(ggml_are_same_shape(x, src0) && x->nb[1] == src0->nb[1] && ggml_are_same_shape(y, src1) && y->nb[1] == src1->nb[1] &&
+            dst[k]->nb[1] == dst[0]->nb[1]);
+        g.x[k]   = (const float *) x->data;
+        g.y[k]   = (const float *) y->data;
+        g.dst[k] = (float *) dst[k]->data;
+    }
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = src0->ne[1];
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    // the block size of launch_mul_mat_vec_f_cuda
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    const int64_t stride_row     = src0->nb[1] / sizeof(float);
+    const int64_t stride_col_y   = src1->nb[1] / sizeof(float);
+    const int64_t stride_col_dst = dst[0]->nb[1] / sizeof(float);
+    cudaStream_t stream = ctx.stream();
+    switch (src1->ne[1]) {
+#define MMVF_GROUP_NCOLS(C) case C: mul_mat_vec_f32_group_switch_block<C>(g, n, ncols, nrows, stride_row, stride_col_y, stride_col_dst, \
+            (int) block_size_best, warp_size, stream); break;
+        MMVF_GROUP_NCOLS(1) MMVF_GROUP_NCOLS(2) MMVF_GROUP_NCOLS(3) MMVF_GROUP_NCOLS(4)
+        MMVF_GROUP_NCOLS(5) MMVF_GROUP_NCOLS(6) MMVF_GROUP_NCOLS(7) MMVF_GROUP_NCOLS(8)
+#undef MMVF_GROUP_NCOLS
+        default: GGML_ABORT("fatal error");
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
