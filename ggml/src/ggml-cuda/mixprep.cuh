@@ -83,7 +83,10 @@ struct ggml_cuda_mix_attn_args {
     float eps   = 0.0f;
     float scale = 1.0f;             // the SOFT_MAX scale
     int   score_block = 0;          // mul_mat_vec_f block size of the scores
-    bool  out_seq_fma = false;      // odd nstates: the output GEMM accumulates by sequential fma (rocBLAS)
+    // the order of the output GEMM's sums: 0 mul_mat_vec_f with one warp (even nstates); odd nstates through hipBLAS:
+    // 1 one token (cublasSgemm), sequential fma; 2 2..8 tokens (the strided batched GEMM, rocBLAS gemvt_warp_reduce),
+    // a product per lane and the shuffle-down tree
+    int   out_order = 0;
 };
 
 #define GGML_CUDA_MIX_ATTN_MAX_Q 8

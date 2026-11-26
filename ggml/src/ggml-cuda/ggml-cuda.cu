@@ -5236,22 +5236,26 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
     if (warp_size != 32 || 1024 % score_block != 0) {
         return -1;
     }
-    bool seq_fma = false;
+    int out_order = 0;
     if (S % 2 == 0) {
         if (!ggml_cuda_should_use_mmvf(trans, cc, warp_size, nq) || ggml_cuda_mmvf_block_size(S, cc, warp_size) != 32) {
             return -1;
         }
     } else {
-        // only where the replay was checked against the BLAS GEMM: hipBLAS/rocBLAS on the inkling2 state counts at one
-        // token. With more tokens the output is a batched GEMM, for which rocBLAS takes another kernel and order
-        // (gemvt_warp_reduce at 3 tokens on gfx1030)
+        // only where the replay was checked bit for bit against hipBLAS/rocBLAS on gfx1030, for the inkling2 state counts:
+        // one token is a cublasSgemm (sequential fma), 2..8 tokens a strided batched GEMM that rocBLAS runs as
+        // gemvt_warp_reduce (a product per lane, then the shuffle tree); from 9 tokens it takes another kernel
 #ifdef GGML_USE_HIP
         static const bool no_seq = getenv("GGML_CUDA_NO_MIX_ATTN_ODD") != nullptr;
-        if (no_seq || (S != 3 && S != 5) || T != 1 ||
+        if (no_seq || (S != 3 && S != 5) || T > 8 || !GGML_CUDA_CC_IS_RDNA2(cc) ||
                 ggml_cuda_should_use_mmf(trans->type, cc, warp_size, trans->ne, trans->nb, nq, false)) {
             return -1;
         }
-        seq_fma = true;
+        // (the gemv order with one query only: with more rocBLAS runs a GEMM)
+        if (T > 1 && nq != 1) {
+            return -1;
+        }
+        out_order = T == 1 ? 1 : 2;
 #else
         return -1;
 #endif // GGML_USE_HIP
@@ -5281,7 +5285,7 @@ static int ggml_cuda_match_mix_attn(const ggml_cgraph * cgraph, int last, const 
     a.eps          = mp.eps;
     a.scale        = sm_scale;
     a.score_block  = score_block;
-    a.out_seq_fma  = seq_fma;
+    a.out_order    = out_order;
     return idx;
 }
 

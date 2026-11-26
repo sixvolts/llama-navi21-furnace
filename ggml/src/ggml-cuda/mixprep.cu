@@ -252,7 +252,7 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
                 break;
             }
             float r;
-            if (a.out_seq_fma) {
+            if (a.out_order == 1) {
                 r = 0.0f;
 #pragma unroll
                 for (int s = 0; s < MS; ++s) {
@@ -260,6 +260,32 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
                         r = fmaf(v[s], s_p[j][s], r);
                     }
                 }
+            } else if (a.out_order == 2) {
+                // rocBLAS gemvt_warp_reduce: thread s < S holds fma(A[s], x[s], 0), the others 0, then the 32-lane
+                // shuffle-down reduction (the lanes past 8 only ever add zeros); checked against hipBLAS for 2..8 tokens
+                float lanes[8];
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    lanes[l] = l < MS && l < S ? fmaf(v[l < MS ? l : 0], s_p[j][l < MS ? l : 0], 0.0f) : 0.0f;
+                }
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    lanes[l] = lanes[l] + 0.0f; // offset 16
+                    lanes[l] = lanes[l] + 0.0f; // offset 8
+                }
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    float nxt[8];
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        nxt[l] = lanes[l] + (l + off < 8 ? lanes[(l + off) % 8] : 0.0f);
+                    }
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        lanes[l] = nxt[l];
+                    }
+                }
+                r = lanes[0];
             } else {
                 // mul_mat_vec_f<float, float, nq, 32>: lane l < S/2 holds mad(mad(0, x[2l], y[2l]), x[2l+1], y[2l+1])
                 float lanes[8];
