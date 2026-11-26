@@ -36,13 +36,25 @@ struct ggml_cuda_mix_prep_group {
 };
 void ggml_cuda_op_mix_prep_group(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_prep_args * args, int n);
 
-// whether a's outputs overlap what b reads (a and b in one grouped launch)
+// whether a's outputs overlap what b reads or writes (a and b in one grouped launch)
 static inline bool ggml_cuda_mix_prep_clash(const ggml_cuda_mix_prep_args & a, const ggml_cuda_mix_prep_args & b) {
     auto hit = [](const void * x, const int64_t nx, const void * y, const int64_t ny) {
         const char * x0 = (const char *) x; const char * x1 = x0 + nx*sizeof(float);
         const char * y0 = (const char *) y; const char * y1 = y0 + ny*sizeof(float);
         return x && y && x0 < y1 && y0 < x1;
     };
+    const int64_t na = a.ntok*a.nstates*a.ncols;
+    const int64_t nb = b.ntok*b.nstates*b.ncols;
+    if (hit(a.norm, na, b.norm, nb) || hit(a.norm, na, b.trans, nb) || hit(a.trans, na, b.norm, nb) || hit(a.trans, na, b.trans, nb)) {
+        return true;
+    }
+    for (int r = 0; r < a.nstates; ++r) {
+        for (int q = 0; q < b.nstates; ++q) {
+            if (hit(a.srcs.raw[r], a.ntok*a.ncols, b.srcs.raw[q], b.ntok*b.ncols) || hit(a.srcs.raw[r], a.ntok*a.ncols, b.norm, nb)) {
+                return true;
+            }
+        }
+    }
     for (int s = 0; s < b.nstates; ++s) {
         const int64_t nin = (b.ntok - 1)*b.srcs.stride[s] + b.ncols;
         if (hit(a.norm, a.ntok*a.nstates*a.ncols, b.srcs.ptr[s], nin) || hit(a.trans, a.ntok*a.nstates*a.ncols, b.srcs.ptr[s], nin)) {

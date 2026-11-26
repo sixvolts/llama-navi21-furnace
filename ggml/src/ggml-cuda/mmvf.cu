@@ -631,19 +631,8 @@ void launch_mul_mat_vec_f_cuda(
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
-    int64_t block_size_best = warp_size;
-    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
-    int64_t max_block_size  = 256;
-    if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
-        max_block_size = 128;
-    }
-    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
-        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
-        if (niter < niter_best) {
-            niter_best      = niter;
-            block_size_best = block_size;
-        }
-    }
+    const int64_t block_size_best = ggml_cuda_mmvf_block_size(ncols, ggml_cuda_info().devices[device].cc, warp_size);
+    const int64_t niter_best      = (ncols + 2*block_size_best - 1) / (2*block_size_best);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
@@ -1185,21 +1174,7 @@ void ggml_cuda_mul_mat_vec_f_group(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = src0->ne[1];
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    // the block size of launch_mul_mat_vec_f_cuda
-    int64_t block_size_best = warp_size;
-    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
-    int64_t max_block_size  = 256;
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
-        max_block_size = 128;
-    }
-    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
-        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
-        if (niter < niter_best) {
-            niter_best      = niter;
-            block_size_best = block_size;
-        }
-    }
+    const int64_t block_size_best = ggml_cuda_mmvf_block_size(ncols, ggml_cuda_info().devices[ctx.device].cc, warp_size);
     const int64_t stride_row     = src0->nb[1] / sizeof(float);
     const int64_t stride_col_y   = src1->nb[1] / sizeof(float);
     const int64_t stride_col_dst = dst[0]->nb[1] / sizeof(float);
@@ -1213,4 +1188,21 @@ void ggml_cuda_mul_mat_vec_f_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         default: GGML_ABORT("fatal error");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+int ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return (int) block_size_best;
 }
