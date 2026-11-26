@@ -80,7 +80,8 @@ backends and GPUs byte-for-byte unchanged.
 **Speculative decoding (`common/speculative.*`, `common/sampling.*`, server)**
 - Speculative sampling (accept with probability min(1, p/q), resample the residual) for DFlash2
   and MTP drafts when the request samples at temperature > 0: about +15% at temperature 1.0 with
-  no change to the output distribution. Enabled with `--spec-draft-temp 1.0`.
+  no change to the output distribution. Upstream's implementation since the 2026-11 merge, used
+  whenever a request samples (it replaced the fork's `--spec-draft-temp`).
 - Drafts are reproducible for a seeded request (per-request drafter RNG).
 - Adaptive draft length from observed acceptance, reset per request.
 - Reduced draft vocabulary (`d2t`) for the MTP head and DFlash drafters:
@@ -107,7 +108,7 @@ needs, and is the exact build behind the numbers above.
 ```sh
 llama-server -m Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf -ngl 99 -fa on -c 131072 \
   -md dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf -ngld 99 \
-  --spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-temp 1.0 \
+  --spec-type draft-dflash --spec-draft-n-max 7 \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
 ```
 

@@ -26,8 +26,8 @@ second-hand. The full setup (BIOS, kernel, ROCm, llama.cpp build, server, web to
 
 **Use the llama.cpp fork**
 [sixvolts/llama-navi21-furnace](https://github.com/sixvolts/llama-navi21-furnace), branch
-`main`, for the drafters: the MTP drafter's reduced vocabulary (below) and
-`--spec-draft-temp` are not in upstream llama.cpp. The model itself is a standard GGUF.
+`main`, for the drafters: the MTP drafter's reduced vocabulary (below) is not in upstream
+llama.cpp. The model itself is a standard GGUF.
 
 ## The model
 

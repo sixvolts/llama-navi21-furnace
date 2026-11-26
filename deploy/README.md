@@ -237,7 +237,8 @@ another checkout, or a path that does not exist yet to clone the fork there firs
 
 The fork is upstream llama.cpp plus changes measured on this card: matrix-multiply and
 flash-attention tuning for RDNA2, fused kernels for Qwen3.5-family models, reduced-vocabulary
-drafters, and **speculative sampling** (`--spec-draft-temp`): at temperature above 0, drafts are
+drafters, and **speculative sampling** (upstream's since the 2026-11 merge, which replaced the fork's
+`--spec-draft-temp`): at temperature above 0, drafts are
 sampled from the drafter's own distribution and accepted with probability min(1, p/q), which
 keeps the output distribution exactly the model's and gains about 15% over drafts that must match
 the model's sample exactly.
@@ -390,8 +391,8 @@ thinking-mode use; Swift's card and its benchmark runs use 0, which is what the 
 llama-server's penalties look at the last 64 tokens (`--repeat-last-n`), not the whole reply as
 in vLLM, so the two are not the same setting anyway. Change any of these on the command line
 (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, passed through by the
-launcher) or per request. The drafters take the request's sampling as it is: with
-`--spec-draft-temp 1.0` a sampled request accepts drafts with the p/q rule, so the output
+launcher) or per request. The drafters take the request's sampling as it is: a sampled
+request accepts drafts with the p/q rule, so the output
 distribution is the model's own at whatever temperature was asked for; temperature 0 uses
 exact-match verification.
 

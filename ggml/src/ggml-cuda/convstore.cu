@@ -75,9 +75,9 @@ static __global__ void conv_store_tiled_f32(
 }
 
 void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_conv_store_args & p) {
-    if (p.cat->ne[0] >= 32) {
-        const ggml_tensor * cat = p.cat;
-        const ggml_tensor * st  = p.state;
+    const ggml_tensor * cat = p.cat;
+    const ggml_tensor * st  = p.state;
+    if (cat->ne[0] >= 32) {
         const dim3 grid((cat->ne[0] + 31)/32, (cat->ne[1] + 31)/32, cat->ne[2]);
         conv_store_tiled_f32<<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
             (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, (char *) st->data,
@@ -88,8 +88,6 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const ggml_tensor * cat = p.cat;
-    const ggml_tensor * st  = p.state;
     const int64_t k = ggml_nelements(cat);
     GGML_ASSERT(k <= UINT32_MAX);
     const int block = 256;
