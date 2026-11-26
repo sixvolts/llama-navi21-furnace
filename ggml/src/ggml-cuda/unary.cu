@@ -1,5 +1,6 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include "q8-1-epilogue.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -755,6 +756,69 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
             break;
         case GGML_UNARY_OP_SOFTPLUS:
             ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            break;
+        default:
+            GGML_ABORT("Unsupported unary op for fused unary+mul");
+    }
+}
+
+// unary_gated_op_kernel for F32 that also writes the result as q8_1 for the matmul that reads it
+// (q8-1-epilogue.cuh): the same expression for dst, rows of n % QK8_1 == 0 values; thread i < n_tail_blocks
+// zeroes padding block i
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g, float * dst, block_q8_1 * yq, const int n_tail_blocks,
+        const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    const int64_t i  = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    const int64_t np = GGML_PAD(n, MATRIX_ROW_PADDING);
+    if (i < n_tail_blocks) {
+        const int n_tail = (int) ((np - n) / QK8_1);
+        ggml_cuda_q8_1_zero_tail(yq, (i / n_tail)*np, (int) n, (int) (i % n_tail), n_tail);
+    }
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    const float v = op(x[j0]) * g[j1];
+    dst[i] = v;
+    // k is a multiple of the warp (n is), so whole warps of one row are here
+    ggml_cuda_q8_1_write(yq, (i / n)*np + (i % n), v);
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_unary_mul_q8_1_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        block_q8_1 * yq) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(ggml_is_contiguous_1(unary_src) && unary_src->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous_1(other_src) && other_src->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_are_same_shape(unary_src, other_src) && ggml_is_contiguous(mul_node));
+    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(unary_src->ne[0] % QK8_1 == 0 && ggml_cuda_info().devices[ctx.device].warp_size == QK8_1);
+
+    const int64_t k  = ggml_nelements(mul_node);
+    const int64_t nc = unary_src->ne[0];
+    const int n_tail_blocks = (int) (ggml_nrows(mul_node)*((GGML_PAD(nc, MATRIX_ROW_PADDING) - nc) / QK8_1));
+    const int64_t num_blocks = (std::max(k, (int64_t) n_tail_blocks) + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    unary_gated_q8_1_kernel<op><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) unary_src->data, (const float *) other_src->data, (float *) mul_node->data, yq, n_tail_blocks,
+        k, nc, unary_src->nb[1] / sizeof(float), other_src->nb[1] / sizeof(float));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, block_q8_1 * yq) {
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_unary_mul_q8_1_impl<op_silu>(ctx, unary_node, mul_node, yq);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_unary_mul_q8_1_impl<op_sigmoid>(ctx, unary_node, mul_node, yq);
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            ggml_cuda_op_unary_mul_q8_1_impl<op_softplus>(ctx, unary_node, mul_node, yq);
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");

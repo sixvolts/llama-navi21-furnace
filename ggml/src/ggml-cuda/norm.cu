@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "q8-1-epilogue.cuh"
 #include "binbcast.cuh"
 #include <memory>
 #include "convert.cuh"
@@ -96,28 +97,6 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
     const float scale = rsqrtf(variance + eps);
     for (int j = start; j < end; j += block_size) {
         dst[j] *= scale;
-    }
-}
-
-// q8_1 epilogue of the fused norms: quantize one value of a row exactly as quantize_q8_1 does.
-// i_cont is the element's index in the contiguous [rows][ncols] output; ncols is a multiple of
-// QK8_1 and the block size a multiple of the warp, so the 32 lanes of a warp hold the 32
-// consecutive values of one q8_1 block, in lane order, as in quantize_q8_1.
-static __device__ __forceinline__ void ggml_cuda_norm_write_q8_1(block_q8_1 * yq, const int64_t i_cont, const float v) {
-    float amax = fabsf(v);
-    amax = warp_reduce_max<QK8_1>(amax);
-
-    const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-
-    const int sum = warp_reduce_sum<QK8_1>((int) q);
-
-    const int64_t ib  = i_cont / QK8_1;
-    const int     iqs = i_cont % QK8_1;
-
-    yq[ib].qs[iqs] = q;
-    if (iqs == 0) {
-        yq[ib].ds = make_half2(d, d * sum);
     }
 }
 
@@ -229,7 +208,8 @@ static __global__ void rms_norm_f32(const T *     x,
             const int64_t xoff = sample*stride_sample + channel*stride_channel + row*stride_row;
             const T * xc   = x   + xoff;
             T       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
-            const int64_t dst_row0 = ((int64_t) (sample*nchannels + channel)*nrows + row)*ncols;
+            // the q8_1 rows are padded to MATRIX_ROW_PADDING, like quantize_q8_1's
+            const int64_t yq_row0 = ((int64_t) (sample*nchannels + channel)*nrows + row)*GGML_PAD(ncols, MATRIX_ROW_PADDING);
 
             [[maybe_unused]] const float * bc   = nullptr;
             [[maybe_unused]] float       * sumc = nullptr;
@@ -307,7 +287,7 @@ static __global__ void rms_norm_f32(const T *     x,
                         }
                         rms_norm_store4(dstc, i, r);
                         if (yq != nullptr) {
-                            ggml_cuda_norm_write_q8_1_x4(yq, dst_row0 + 4*i, r);
+                            ggml_cuda_norm_write_q8_1_x4(yq, yq_row0 + 4*i, r);
                         }
                     }
                 }
@@ -348,7 +328,7 @@ static __global__ void rms_norm_f32(const T *     x,
                         if (yq != nullptr) {
                             // the matmul that consumes this row wants it as q8_1: same block layout, lane
                             // mapping and reductions as quantize_q8_1 (32 consecutive columns per warp).
-                            ggml_cuda_norm_write_q8_1(yq, dst_row0 + col, v);
+                            ggml_cuda_q8_1_write(yq, yq_row0 + col, v);
                         }
                     } else if constexpr (do_scale) {
                         dstc[col] = ggml_cuda_cast<T>(scale_out * (scale * xi));
@@ -356,6 +336,10 @@ static __global__ void rms_norm_f32(const T *     x,
                         dstc[col] = ggml_cuda_cast<T>(scale * xi);
                     }
                 }
+            }
+
+            if (yq != nullptr) {
+                ggml_cuda_q8_1_zero_tail(yq, yq_row0, ncols, tid, block_size);
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -850,32 +834,6 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-// The fused norms can hand their output to the following matmul already quantized to q8_1: the
-// buffer is allocated here, filled by the norm kernel and registered in the q8_1 cache under the
-// key the matmul will look up, so the separate quantize launch is skipped. Only when the output
-// row is already a multiple of the padding (no zero-filled tail blocks to write).
-static block_q8_1 * ggml_cuda_norm_q8_1_buffer(ggml_backend_cuda_context & ctx, const ggml_tensor * out, const ggml_tensor * mm,
-        std::unique_ptr<ggml_cuda_pool_alloc<char>> & owned) {
-    if (mm == nullptr) {
-        return nullptr;
-    }
-    const int64_t ne10_padded = GGML_PAD(out->ne[0], MATRIX_ROW_PADDING);
-    if (ne10_padded != out->ne[0] || !ggml_is_contiguous(out) || out->type != GGML_TYPE_F32) {
-        return nullptr;
-    }
-    const size_t nbytes = (size_t) out->ne[3]*out->ne[2]*out->ne[1]*ne10_padded*sizeof(block_q8_1)/QK8_1;
-    owned = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes);
-    return (block_q8_1 *) owned->get();
-}
-
-static void ggml_cuda_norm_q8_1_register(ggml_backend_cuda_context & ctx, const ggml_tensor * out,
-        std::unique_ptr<ggml_cuda_pool_alloc<char>> & owned) {
-    if (!owned) {
-        return;
-    }
-    ctx.q8_1_cache.insert(ggml_cuda_q8_1_cache_key(out, out->data, GGML_PAD(out->ne[0], MATRIX_ROW_PADDING), ctx.curr_stream_no), std::move(owned));
-}
-
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const ggml_tensor * mm,
         const ggml_tensor * x) {
     const ggml_tensor * rms_norm_src = x ? x : dst->src[0];
@@ -925,7 +883,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nsamples  = mul_src->ne[3];
 
     std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
-    block_q8_1 * yq = ggml_cuda_norm_q8_1_buffer(ctx, mul_tensor, mm, q8_1_owned);
+    block_q8_1 * yq = ggml_cuda_q8_1_prefill_buffer(ctx, mul_tensor, mm, 4*QK8_1, q8_1_owned);
 
     rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
@@ -938,7 +896,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                               eps, stream, yq);
     });
 
-    ggml_cuda_norm_q8_1_register(ctx, mul_tensor, q8_1_owned);
+    ggml_cuda_q8_1_prefill_register(ctx, mm, q8_1_owned);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
@@ -1103,7 +1061,7 @@ void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t ne03 = add->ne[3];
 
     std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
-    block_q8_1 * yq = ggml_cuda_norm_q8_1_buffer(ctx, mul, mm, q8_1_owned);
+    block_q8_1 * yq = ggml_cuda_q8_1_prefill_buffer(ctx, mul, mm, 4*QK8_1, q8_1_owned);
 
     rms_norm_mul_f32_cuda(add, w, nullptr, (float *) mul->data,
                           ne00, ne01, ne02, ne03,
@@ -1115,5 +1073,5 @@ void ggml_cuda_op_add_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
                           eps, ctx.stream(), yq,
                           (const float *) a->data, (const float *) b->data, (float *) add->data);
 
-    ggml_cuda_norm_q8_1_register(ctx, mul, q8_1_owned);
+    ggml_cuda_q8_1_prefill_register(ctx, mm, q8_1_owned);
 }

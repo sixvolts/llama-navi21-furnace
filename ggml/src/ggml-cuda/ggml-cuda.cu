@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/q8-1-epilogue.cuh"
 #include "ggml-cuda/l2clip.cuh"
 #include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/loopctl.cuh"
@@ -4601,10 +4602,11 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     return a0 < b1 && b0 < a1;
 }
 
-// The MUL_MAT that will consume the fused norm's output `out` as the quantized-activation (MMVQ)
-// operand, if it follows within a few nodes: the norm kernel then emits the q8_1 activation
-// itself and the matmul finds it in the cache instead of launching the quantizer (RDNA2 only).
-static const ggml_tensor * ggml_cuda_norm_mmvq_consumer(const ggml_cgraph * cgraph, const int i, const ggml_tensor * out) {
+// The MUL_MAT or MUL_MAT_ID that will consume `out` (the output of node i, a fused norm or another producer
+// with a q8_1 epilogue) as the quantized-activation (MMVQ) operand, if it follows within a few nodes: the
+// producer then emits the q8_1 activation itself and the matmul finds it in the cache instead of launching
+// the quantizer (RDNA2 only, see q8-1-epilogue.cuh).
+static const ggml_tensor * ggml_cuda_q8_1_consumer(const ggml_cgraph * cgraph, const int i, const ggml_tensor * out) {
     static const bool off = getenv("GGML_CUDA_NO_Q8_1_CACHE") != nullptr || getenv("GGML_CUDA_NO_NORM_Q8_1") != nullptr;
     if (off) {
         return nullptr;
@@ -4613,15 +4615,31 @@ static const ggml_tensor * ggml_cuda_norm_mmvq_consumer(const ggml_cgraph * cgra
     if (!GGML_CUDA_CC_IS_RDNA2(cc)) {
         return nullptr;
     }
-    if (out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] % MATRIX_ROW_PADDING != 0) {
+    if (out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] % (4*QK8_1) != 0) {
         return nullptr;
     }
     for (int k = i + 1; k < cgraph->n_nodes && k < i + 16; ++k) {
         const ggml_tensor * n = cgraph->nodes[k];
-        if (n->op != GGML_OP_MUL_MAT || n->src[1] != out) {
+        // a MUL_MAT of out, or a MUL_MAT_ID of out or of a contiguous reshape of it (the MoE input)
+        const ggml_tensor * src1 = n->src[1];
+        const bool reads_out = src1 == out || (n->op == GGML_OP_MUL_MAT_ID && src1 && src1->op == GGML_OP_RESHAPE &&
+            src1->src[0] == out && src1->data == out->data && ggml_is_contiguous(src1));
+        if ((n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) || !reads_out) {
             continue;
         }
         const ggml_tensor * src0 = n->src[0];
+        if (!ggml_is_quantized(src0->type)) {
+            continue; // an F32/F16 matmul (the MoE router) reads the norm output itself
+        }
+        if (n->op == GGML_OP_MUL_MAT_ID) {
+            // the dispatch of ggml_cuda_mul_mat_id for a quantized src0
+            if (!ggml_is_quantized(src0->type) || n->type != GGML_TYPE_F32 || n->ne[2] > MMVQ_MAX_BATCH_SIZE ||
+                    n->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) ||
+                    ggml_cuda_should_use_mmq_few(src0, src1, n->src[2], cc)) {
+                return nullptr;
+            }
+            return n;
+        }
         const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
         if (bad_padding_clear || !ggml_is_quantized(src0->type) || n->type != GGML_TYPE_F32 ||
@@ -6244,7 +6262,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_situ_args args;
         int last = ggml_cuda_match_situ(cgraph, i, args);
         if (last > 0 && ggml_cuda_check_fusion_memory_ranges(cgraph, i, last - i + 1, &last, 1)) {
-            ggml_cuda_op_situ(*cuda_ctx, args);
+            // the expert down MUL_MAT_ID reads the result: hand it over as q8_1 too
+            static const bool producer_q8_1_off = getenv("GGML_CUDA_NO_PRODUCER_Q8_1") != nullptr;
+            const ggml_tensor * mm = producer_q8_1_off ? nullptr : ggml_cuda_q8_1_consumer(cgraph, last, args.dst);
+            std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
+            block_q8_1 * yq = ggml_cuda_q8_1_prefill_buffer(*cuda_ctx, args.dst, mm, QK8_1, q8_1_owned);
+            ggml_cuda_op_situ(*cuda_ctx, args, yq);
+            ggml_cuda_q8_1_prefill_register(*cuda_ctx, mm, q8_1_owned);
             return last - i;
         }
     }
@@ -7047,7 +7071,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i)) {
         ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
-            ggml_cuda_norm_mmvq_consumer(cgraph, i + 2, cgraph->nodes[i + 2]));
+            ggml_cuda_q8_1_consumer(cgraph, i + 2, cgraph->nodes[i + 2]));
         return 2;
     }
 
@@ -7067,7 +7091,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_tensor * mul = cgraph->nodes[i + 2];
         const ggml_tensor * x = node->src[0];
         if (!ggml_cuda_tensors_overlap(x, mul)) {
-            ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, ggml_cuda_norm_mmvq_consumer(cgraph, i + 2, mul), x);
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms, mul, ggml_cuda_q8_1_consumer(cgraph, i + 2, mul), x);
             return 2;
         }
     }
@@ -7079,7 +7103,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1],
-            ggml_cuda_norm_mmvq_consumer(cgraph, i + 1, cgraph->nodes[i + 1]));
+            ggml_cuda_q8_1_consumer(cgraph, i + 1, cgraph->nodes[i + 1]));
         return 1;
     }
 
@@ -7101,7 +7125,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        // with a q8_1 copy for the MMVQ matmul that reads the product (the inkling2 attention output gate)
+        static const bool producer_q8_1_off = getenv("GGML_CUDA_NO_PRODUCER_Q8_1") != nullptr;
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * mm = producer_q8_1_off || mul->type != GGML_TYPE_F32 ? nullptr : ggml_cuda_q8_1_consumer(cgraph, i + 1, mul);
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_owned;
+        block_q8_1 * yq = ggml_cuda_q8_1_prefill_buffer(*cuda_ctx, mul, mm, QK8_1, q8_1_owned);
+        if (yq) {
+            ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul, yq);
+            ggml_cuda_q8_1_prefill_register(*cuda_ctx, mm, q8_1_owned);
+            return 1;
+        }
+        ggml_cuda_op_unary_mul(*cuda_ctx, node, mul);
         return 1;
     }
 
