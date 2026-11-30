@@ -5,6 +5,9 @@ Unsloth's UD-Q4_K_XL GGUF and the DSpark speculative drafter: about 60 t/s plain
 on average with the drafter (up to 108 t/s when the reply quotes its input), 1700 t/s prefill, and
 up to 128k context, fully on the GPU.
 
+The same model on an Instinct MI50 (gfx906) with the sibling fork is described in
+[llamacpp-gfx906-furnace/INKLING.md](https://github.com/sixvolts/llamacpp-gfx906-furnace/blob/gfx906-perf/INKLING.md).
+
 This page covers only what differs from the main guide. Do sections 1 to 7 of
 [README.md](README.md) first (hardware, BIOS, OS, kernel parameters, ROCm, GPU check, build), then
 come back here for the model, the drafter and the server.
