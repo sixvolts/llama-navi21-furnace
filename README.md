@@ -12,6 +12,11 @@ kernel, ROCm, build, models, server, web tools) is in [deploy/README.md](deploy/
 the quantized model and drafters are on Hugging Face at
 [SixVolts/Swift-1.5-Qwen3.8-27B-GGUF](https://huggingface.co/SixVolts/Swift-1.5-Qwen3.8-27B-GGUF).
 
+The second supported model is **Inkling-2-Mini**, Thinking Machines' 26B looped mixture-of-experts,
+at Unsloth's UD-Q4_K_XL with its DSpark drafter: 61 t/s plain decode on one V620 (twice stock
+upstream), 67-75 t/s with the drafter, up to 128k context. Setup and numbers are in [deploy/INKLING.md](deploy/INKLING.md) and
+[below](#inkling-2-mini-on-one-v620).
+
 ## Performance on one V620
 
 Swift-Qwen3.8-27B Q4_K_XL (Swift 1.0, 16.6 GiB), flash attention, 128k context, card at 300 W.
@@ -46,9 +51,27 @@ DFlash2 is the better drafter for short mixed work (math, code, lists: up to 76 
 its speed at depth because its cost does not grow with context. Details, methodology and the
 history of every number are in [PROGRESS-phoebe.md](PROGRESS-phoebe.md).
 
+## Inkling-2-Mini on one V620
+
+[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) UD-Q4_K_XL
+([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), 16.4 GiB:
+NVFP4 experts, Q8_0 elsewhere), flash attention:
+
+| | this fork | stock upstream |
+|---|---|---|
+| pp512 | 1708 t/s | 918 t/s (fa off; fa on aborts) |
+| tg128 | 61.4 t/s | 30.0 t/s |
+| pp512 / tg128 at 32k depth | 1016 / 50.9 t/s | |
+| DSpark (3 tokens), server, 6-prompt mean, temperature 0 | 74.9 t/s (59.5 without) | |
+| DSpark (3 tokens), server, 6-prompt mean, temperature 1.0 | 66.6 t/s (57.5 without) | |
+
+Logits are byte-identical to upstream's with flash attention off. The setup (download, server
+flags, sampling, draft length) is in [deploy/INKLING.md](deploy/INKLING.md).
+
 ## What is changed relative to upstream
 
-The fork tracks upstream `master` (rebased, not merged; see the commit list for the exact base).
+The fork tracks upstream `master` (last merged at af5c58347, 2026-11-24, together with DSpark from
+[#32218](https://github.com/ggml-org/llama.cpp/pull/32218)).
 Everything below is scoped to HIP / RDNA2 or to the speculative-decoding code and leaves other
 backends and GPUs byte-for-byte unchanged.
 
@@ -83,10 +106,23 @@ backends and GPUs byte-for-byte unchanged.
   no change to the output distribution. Upstream's implementation since the 2026-11 merge, used
   whenever a request samples (it replaced the fork's `--spec-draft-temp`).
 - Drafts are reproducible for a seeded request (per-request drafter RNG).
-- Adaptive draft length from observed acceptance, reset per request.
+- Adaptive draft length (from a cap of 4): each request starts at 2 and moves to the length that
+  maximizes accepted tokens per millisecond, using step times measured on the card and the
+  request's own acceptance. It switches only when the switch pays for itself, since a new length
+  rebuilds the GPU graphs (~15 ms on the V620). `LLAMA_SPEC_ADAPTIVE_EMA=1` keeps the older
+  acceptance-only rule.
 - Reduced draft vocabulary (`d2t`) for the MTP head and DFlash drafters:
   `scripts/draft-vocab/build-draft-vocab.py` replaces a drafter's output head with the most
   likely rows of the target's own head, several times cheaper per draft step.
+
+**Inkling-2-Mini (`inkling2_loop`)**
+- RDNA2 NVFP4 kernels: matrix-vector with one wave per row and one load for the block scales;
+  batched matmul with prefetched weight tiles and MoE tiles that skip padding columns.
+- Fused kernels for the looped layers' small ops (loop controller, `mix()` attention, dynamic and
+  static short convolutions, relative-position bias, K/V cache writes with their norm): about
+  1750 launches per token instead of 2800. Decode is launch-bound on this model, so this is
+  most of the 2x over upstream.
+- DSpark: greedy drafts skip the drafter's top-k sampling chain.
 
 **Chat formats**
 - Cohere Command A (`cohere2`) tool-call and thinking parsing (`common/parsers/cohere2.cpp`).
@@ -119,6 +155,8 @@ For long-context sessions use the MTP drafter instead:
 
 - [PROGRESS-phoebe.md](PROGRESS-phoebe.md): the working log of the single-V620 tuning, with
   every measurement, the negative results, and the reasoning behind each change.
+- [deploy/INKLING.md](deploy/INKLING.md): running Inkling-2-Mini with its DSpark drafter on one
+  V620 (download, server flags, sampling, draft length, troubleshooting).
 - [NAVI21.md](NAVI21.md): the original gfx1030 flash-attention write-up (the abort, its root cause,
   the first fix and its validation across Qwen, Gemma and MoE models).
 - [DEPLOY-NOTES.md](DEPLOY-NOTES.md): serving Qwen3.5-122B-A10B on a 4x V620 box.
