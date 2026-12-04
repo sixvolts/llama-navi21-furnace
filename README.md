@@ -17,6 +17,11 @@ at Unsloth's UD-Q4_K_XL with its DSpark drafter: 61 t/s plain decode on one V620
 upstream), 67-75 t/s with the drafter, up to 128k context. Setup and numbers are in [deploy/INKLING.md](deploy/INKLING.md) and
 [below](#inkling-2-mini-on-one-v620).
 
+The third is **Qwen4-35B-A3B**, a 35B-A3B mixture-of-experts with sparse attention and an n-gram
+embedding table that stays in system RAM: 63 t/s plain decode, 94-98 t/s with its built-in MTP
+head, 2000 t/s prefill, up to 256k context on one V620. Setup and numbers are in
+[deploy/QWEN4.md](deploy/QWEN4.md) and [below](#qwen4-35b-a3b-on-one-v620).
+
 ## Performance on one V620
 
 Swift-Qwen3.8-27B Q4_K_XL (Swift 1.0, 16.6 GiB), flash attention, 128k context, card at 300 W.
@@ -67,6 +72,25 @@ NVFP4 experts, Q8_0 elsewhere), flash attention:
 
 Logits are byte-identical to upstream's with flash attention off. The setup (download, server
 flags, sampling, draft length) is in [deploy/INKLING.md](deploy/INKLING.md).
+
+## Qwen4-35B-A3B on one V620
+
+[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) UD-Q4_K_XL (24.7 GB on the
+card, the 11.5 GB n-gram table in system RAM with `-ot per_layer_token_embd=CPU`), flash
+attention:
+
+| | this fork | stock upstream |
+|---|---|---|
+| pp512 | 2015 t/s | 1977 t/s (fa off; fa on aborts) |
+| tg128 | 63.5 t/s | 62.8 t/s (fa off) |
+| pp512 / tg128 at 32k depth | 901 / 52.7 t/s | |
+| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 98.0 t/s (58.7 without) | |
+| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 94.2 t/s (60.8 without) | |
+
+The model code is upstream's (`qwen4exp`, with the final Qwen4 commit
+[#33626](https://github.com/ggml-org/llama.cpp/pull/33626)), plus two upstream commits picked for
+RDNA2 decode (+4.5%). The setup (download, server flags, VRAM by context, thinking control) is in
+[deploy/QWEN4.md](deploy/QWEN4.md).
 
 ## What is changed relative to upstream
 
@@ -157,6 +181,8 @@ For long-context sessions use the MTP drafter instead:
   every measurement, the negative results, and the reasoning behind each change.
 - [deploy/INKLING.md](deploy/INKLING.md): running Inkling-2-Mini with its DSpark drafter on one
   V620 (download, server flags, sampling, draft length, troubleshooting).
+- [deploy/QWEN4.md](deploy/QWEN4.md): running Qwen4-35B-A3B with its MTP head on one V620, the
+  n-gram table in system RAM (download, server flags, VRAM by context, thinking, troubleshooting).
 - [NAVI21.md](NAVI21.md): the original gfx1030 flash-attention write-up (the abort, its root cause,
   the first fix and its validation across Qwen, Gemma and MoE models).
 - [DEPLOY-NOTES.md](DEPLOY-NOTES.md): serving Qwen3.5-122B-A10B on a 4x V620 box.

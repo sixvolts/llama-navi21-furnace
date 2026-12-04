@@ -36,6 +36,7 @@ install; please open an issue for anything that differs.
 ```
 README.md                    this guide
 INKLING.md                   the same box running Inkling-2-Mini with its DSpark drafter
+QWEN4.md                     the same box running Qwen4-35B-A3B with its MTP head
 serve-v620.sh                llama-server launcher (model, drafter, web tools, prompt, UI defaults)
 scripts/install-packages.sh  Ubuntu packages, user groups, pinned cmake
 scripts/check-gpu.sh         checks BAR, ECC, compute node and ROCm; run after any change
