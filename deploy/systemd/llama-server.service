@@ -6,8 +6,7 @@
 # Logs: journalctl --user -u llama-server -f
 [Unit]
 Description=llama-server (Swift-1.5-Qwen3.8-27B on a Radeon PRO V620)
-After=network-online.target
-Wants=network-online.target
+# Note: network-online.target is a system-manager target and does not exist in --user units
 
 [Service]
 Type=simple

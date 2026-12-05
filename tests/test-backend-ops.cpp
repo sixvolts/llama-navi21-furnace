@@ -4682,7 +4682,9 @@ struct test_conv_store : public test_case {
         ggml_tensor * st   = ggml_cpy(ctx, last, cell);
 
         ggml_tensor * out = ggml_ssm_conv(ctx, x, w);
-        out = ggml_add(ctx, ggml_sum(ctx, ggml_scale(ctx, st, 1.0f)), ggml_sum(ctx, out)); // the CPY right after the CONCAT
+        ggml_tensor * w_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs);
+        ggml_tensor * w_out = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ch, n_tokens, n_seqs);
+        out = ggml_add(ctx, ggml_sum(ctx, ggml_mul(ctx, ggml_scale(ctx, st, 1.0f), w_st)), ggml_sum(ctx, ggml_mul(ctx, out, w_out))); // the CPY right after the CONCAT
         ggml_set_name(out, "out");
         return out;
     }
@@ -4784,8 +4786,9 @@ struct test_ctl_prep : public test_case {
         ggml_tensor * gate = ggml_concat(ctx, ncur, ggml_rms_norm(ctx, msg, 1e-6f), 0);
         gate = ggml_mul_mat(ctx, w, gate);
 
-        // the CONTs are read again, as by the controller mix
-        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, cur, msg), ggml_sum(ctx, gate));
+        // the CONTs are read again, as by the controller mix; weight gate so token swaps cannot cancel out
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, n_tokens);
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, cur, msg), ggml_sum(ctx, ggml_mul(ctx, gate, w_gate)));
         if (other) {
             out = ggml_add(ctx, out, ggml_sum(ctx, other));
         }
@@ -12983,8 +12986,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 4, 77}) {
         for (bool sc : {false, true}) {
             for (bool tau : {false, true}) {
-                test_cases.emplace_back(new test_l2_clip({ 128, 24, n_tok, 1 }, sc, tau, 22.6f));
-                test_cases.emplace_back(new test_l2_clip({ 16, 24, n_tok, 1 }, sc, tau, 8.0f));
+                // thresholds near the expected row L2 norm (~5.7 / 9.8 for 128, ~2.0 / 3.5 for 16) so both
+                // clipped and unclipped rows occur in every configuration
+                test_cases.emplace_back(new test_l2_clip({ 128, 24, n_tok, 1 }, sc, tau, sc ? 5.6f : 9.8f));
+                test_cases.emplace_back(new test_l2_clip({ 16, 24, n_tok, 1 }, sc, tau, sc ? 2.0f : 3.4f));
             }
         }
         test_cases.emplace_back(new test_l2_clip({ 128, 8, n_tok, 1 }, false, false, 0.5f)); // every row clipped
@@ -15080,6 +15085,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
+
+    // gdn state gather from recurrent-state cache
+    test_cases.emplace_back(new test_gated_delta_net_state_gather(4, 32, 1, 1, 4, 1));
+    test_cases.emplace_back(new test_gated_delta_net_state_gather(4, 64, 4, 1, 6, 1));
+    test_cases.emplace_back(new test_gated_delta_net_state_gather(4, 32, 2, 2, 6, 1));
+    test_cases.emplace_back(new test_gated_delta_net_state_gather(8, 32, 4, 1, 8, 2));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

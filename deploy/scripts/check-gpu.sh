@@ -24,11 +24,17 @@ for dev in /sys/bus/pci/devices/*; do
   drv=$(basename "$(readlink $dev/driver 2>/dev/null)" 2>/dev/null)
   name=$(lspci -s $addr 2>/dev/null | cut -d: -f3- | sed 's/^ //')
   echo "  $addr  ${name:-?}  driver=${drv:-none}  link=$(cat $dev/current_link_speed 2>/dev/null | cut -d' ' -f1-2) x$(cat $dev/current_link_width 2>/dev/null)"
-  # largest BAR from the resource file (start end flags per line)
-  big=$(awk '{s=strtonum($1); e=strtonum($2); if (e>s && e-s+1>m) m=e-s+1} END {printf "%d", m/1048576}' $dev/resource)
+  # largest BAR from the resource file (start end flags per line; pure bash so mawk/gawk both work)
+  max_bar=0
+  while read -r s e _; do
+    if (( e > s && e - s + 1 > max_bar )); then
+      max_bar=$(( e - s + 1 ))
+    fi
+  done < "$dev/resource"
+  big=$(( max_bar / 1048576 ))
   echo "      largest BAR: ${big} MiB"
-  if echo "$name" | grep -qi 'V620'; then
-    cards+=($addr)
+  if [ "$(cat "$dev/device" 2>/dev/null)" = 0x73a1 ] || echo "$name" | grep -qi 'V620'; then
+    cards+=("$addr")
     [ "${big:-0}" -ge 32768 ] || fail "$addr: the 32 GB VRAM BAR is not assigned - enable Above 4G Decoding and disable CSM in the BIOS"
   fi
 done

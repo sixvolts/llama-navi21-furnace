@@ -41,19 +41,33 @@ ap.add_argument('--k', type=int, default=65536)
 ap.add_argument('--ranking', default=str(Path(__file__).with_name('qwen3.5-token-ranking.txt')))
 args = ap.parse_args()
 
+if args.k <= 0:
+    sys.exit(f'--k must be positive (got {args.k})')
+
 tgt = gguf.GGUFReader(args.target)
-head = next(t for t in tgt.tensors if t.name == 'output.weight')
+head = next((t for t in tgt.tensors if t.name == 'output.weight'), None)
+if head is None:
+    sys.exit(f'{args.target}: missing output.weight (tied embeddings not supported)')
+n_embd_tgt = int(head.shape[0])
 n_vocab = int(head.shape[1])
 f = tgt.fields['tokenizer.ggml.token_type']
 types = [int(f.parts[i][0]) for i in f.data]
 assert len(types) == n_vocab, 'target vocabulary and output projection disagree'
 
 keep = {i for i, t in enumerate(types) if t != gguf.TokenType.NORMAL}
-for line in open(args.ranking):
-    if len(keep) >= args.k:
-        break
-    if line.strip():
-        keep.add(int(line))
+with open(args.ranking) as rf:
+    for lineno, line in enumerate(rf, 1):
+        if len(keep) >= args.k:
+            break
+        s = line.strip()
+        if not s:
+            continue
+        tok = int(s)
+        if tok < 0:
+            sys.exit(f'{args.ranking}:{lineno}: negative token id {tok}')
+        if tok >= n_vocab:
+            continue
+        keep.add(tok)
 for i in range(n_vocab):
     if len(keep) >= args.k:
         break
@@ -63,21 +77,30 @@ rows = np.array(head.data)[ids]            # quantized rows as raw bytes
 
 src = gguf.GGUFReader(args.drafter)
 arch = src.fields['general.architecture'].contents()
+n_embd_src = int(src.fields[f'{arch}.embedding_length'].contents())
+if n_embd_src != n_embd_tgt:
+    sys.exit(f'embedding_length mismatch: drafter has {n_embd_src}, target output.weight has {n_embd_tgt}')
 if arch == 'dflash':
     head_name, drop = 'output.weight', set()
-elif f'{arch}.nextn_predict_layers' in src.fields:
+elif arch == 'qwen35' and f'{arch}.nextn_predict_layers' in src.fields:
     il = src.fields[f'{arch}.block_count'].contents() - 1
     head_name, drop = f'blk.{il}.nextn.shared_head_head.weight', {'output.weight'}
 else:
-    sys.exit(f'{args.drafter}: not a DFlash or MTP drafter (architecture {arch})')
+    sys.exit(f'{args.drafter}: not a supported DFlash or Qwen3.5 MTP drafter (architecture {arch})')
 
 w = gguf.GGUFWriter(args.out, arch)
 for name, fld in src.fields.items():
     if name.startswith('GGUF.') or name == 'general.architecture':
         continue
+    if name == 'general.alignment':
+        w.add_custom_alignment(int(fld.contents()))
+        continue
     vt = fld.types[0]
     if vt == gguf.GGUFValueType.ARRAY:
-        w.add_key_value(name, fld.contents(), vt, sub_type=fld.types[-1])
+        vals = fld.contents()
+        if len(vals) == 0:
+            continue
+        w.add_key_value(name, vals, vt, sub_type=fld.types[-1])
     else:
         w.add_key_value(name, fld.contents(), vt)
 for t in src.tensors:

@@ -2,12 +2,21 @@
 # Set the Radeon PRO V620 power cap to its 300 W board rating.
 # Only acts where the driver reports a 300 W maximum (the patched amdgpu module); with the
 # stock module the maximum is 250 W and nothing is written.
-status=1
-for f in /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap_max; do
-    [ -r "$f" ] || continue
-    if [ "$(cat "$f")" = 300000000 ]; then
-        cap="${f%_max}"
-        echo 300000000 > "$cap" && echo "v620-powercap: set $cap to 300 W" && status=0
-    fi
+status=0
+for dev in /sys/class/drm/card*/device; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x1002 ] || continue
+    [ "$(cat "$dev/device" 2>/dev/null)" = 0x73a1 ] || continue
+    for f in "$dev"/hwmon/hwmon*/power1_cap_max; do
+        [ -r "$f" ] || continue
+        if [ "$(cat "$f")" = 300000000 ]; then
+            cap="${f%_max}"
+            if echo 300000000 > "$cap"; then
+                echo "v620-powercap: set $cap to 300 W"
+            else
+                echo "v620-powercap: failed to set $cap" >&2
+                status=1
+            fi
+        fi
+    done
 done
 exit $status

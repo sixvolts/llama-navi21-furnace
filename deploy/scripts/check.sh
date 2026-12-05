@@ -37,17 +37,15 @@ LOG=$(mktemp -d "${TMPDIR:-/tmp}/llama-check.XXXXXX")
 
 # GPU kernels compared with the CPU backend: everything this model's graph uses, and the fork's
 # fused kernels. MUL_MAT is the gate for the matrix-multiply work (1297 cases).
-OPS=${OPS:-MUL_MAT,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,L2_CLIP,SITU,LOOP_CTL,SSM_CONV_RESID,MIX_PREP,DYN_CONV,CONV_STORE,CTL_PREP,REL_BIAS,GATED_DELTA_NET,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
+OPS=${OPS:-MUL_MAT,MUL_MAT_ID,FLASH_ATTN_EXT,CPY,ADD,MUL,RMS_NORM,RMS_NORM_SCALE,ADD_RMS_NORM_MUL,ADD_SOFTPLUS_MUL,L2_CLIP,SITU,LOOP_CTL,SSM_CONV_RESID,MIX_PREP,DYN_CONV,CONV_STORE,CONV_FOLD,CTL_PREP,REL_BIAS,Q8_1_EPILOGUE,GATED_DELTA_NET,GATED_DELTA_NET_STATE_GATHER,SSM_CONV,ROPE,GET_ROWS,SET_ROWS,SOFT_MAX,GLU,UNARY,CONCAT,CONT,SCALE,ARGMAX,TOP_K}
 
 # C++ tests that need what this machine does not have:
 #   test-tokenizers-ggml-vocabs  the ggml-vocabs files (a separate download)
 #   test-jinja-py                jinja2 in the system python
 #   test-backend-ops             run in the kernels stage, against ROCm0 only
-# and one known failure that does not concern this deployment:
-#   test-chat                    the command-r7b template through the fork's cohere2 parser
 # and two Python conversion tests that need torch/transformers, which the system Python lacks:
 #   test-conversion-fp8, test-kv-cache-scales
-UNIT_EXCLUDE=${UNIT_EXCLUDE:-'^(test-backend-ops|test-tokenizers-ggml-vocabs|test-jinja-py|test-chat|test-conversion-fp8|test-kv-cache-scales)$'}
+UNIT_EXCLUDE=${UNIT_EXCLUDE:-'^(test-backend-ops|test-tokenizers-ggml-vocabs|test-jinja-py|test-conversion-fp8|test-kv-cache-scales)$'}
 
 declare -a RESULTS=()
 rc=0
@@ -120,14 +118,28 @@ if want model; then
   fi
 fi
 
-bench() { "$1/llama-bench" -m "$MODEL" -ngl 99 -fa 1 -p 512 -n 128 -r 3 -o csv 2>/dev/null |
-          awk -F, 'NR>1 {gsub(/"/,""); t=($0 ~ /,512,0,/) ? "pp512" : "tg128"; printf "%s %.1f  ", t, $(NF-1)}'; }
+bench() {
+  local csv
+  csv=$("$1/llama-bench" -m "$MODEL" -ngl 99 -fa 1 -p 512 -n 128 -r 3 -o csv 2>> "$LOG/bench.err") || return 1
+  printf '%s\n' "$csv" | awk -F, 'NR>1 {gsub(/"/,""); t=($0 ~ /,512,0,/) ? "pp512" : "tg128"; printf "%s %.1f  ", t, $(NF-1)}'
+}
 if want bench; then
   echo "== bench (llama-bench pp512 / tg128)"
   if ! gpu_free; then skip "bench: llama-server is running (STOP_SERVER=1 to stop it)"
+  elif [ ! -f "$MODEL" ]; then fail "bench: $MODEL not found"
   else
-    now=$(bench "$BIN"); pass "bench: this build  $now"
-    [ -n "$BASE" ] && RESULTS+=("      bench: $BASE  $(bench "$BASE/bin")")
+    if now=$(bench "$BIN") && [ -n "$now" ]; then
+      pass "bench: this build  $now"
+      if [ -n "$BASE" ]; then
+        if base_res=$(bench "$BASE/bin") && [ -n "$base_res" ]; then
+          RESULTS+=("      bench: $BASE  $base_res")
+        else
+          fail "bench: baseline $BASE failed; see $LOG/bench.err"
+        fi
+      fi
+    else
+      fail "bench: llama-bench failed; see $LOG/bench.err"
+    fi
   fi
 fi
 

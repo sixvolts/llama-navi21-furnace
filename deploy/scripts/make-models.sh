@@ -22,7 +22,6 @@ MODELS=${MODELS:-$HOME/models}
 LLAMA_DIR=${LLAMA_DIR:-$repo}
 PYTHON=${PYTHON:-$HOME/.venv-llama/bin/python}
 CONVERT_VENV=${CONVERT_VENV:-$HOME/.venv-llama-convert}
-auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
 BIN=$LLAMA_DIR/build/bin
 THREADS=$(nproc)
 
@@ -33,7 +32,11 @@ get() { # <repo> <path in repo> [local name]
   local out=${3:-$(basename "$2")}
   [ -f "$out" ] && { echo "have $out"; return; }
   echo "== $out"
-  curl -fL -C - ${auth[@]+"${auth[@]}"} -o "$out.part" "https://huggingface.co/$1/resolve/main/$2"
+  if [ -n "${HF_TOKEN:-}" ]; then
+    curl -fL -C - -K <(printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN") -o "$out.part" "https://huggingface.co/$1/resolve/main/$2"
+  else
+    curl -fL -C - -o "$out.part" "https://huggingface.co/$1/resolve/main/$2"
+  fi
   mv "$out.part" "$out"
 }
 
@@ -57,9 +60,10 @@ export ROCM_PATH=/usr HIP_PATH=/usr
 # 2. safetensors to a BF16 GGUF. --no-mtp leaves out the MTP head: it is the base model's,
 #    unchanged by the fine-tune, and is used through Unsloth's separate MTP drafter (step 5)
 if [ ! -f Swift-1.5-Qwen3.8-27B-BF16.gguf ]; then
-  if [ ! -x "$CONVERT_VENV/bin/python" ]; then
-    python3 -m venv "$CONVERT_VENV"
+  if [ ! -f "$CONVERT_VENV/.ready" ]; then
+    [ -x "$CONVERT_VENV/bin/python" ] || python3 -m venv "$CONVERT_VENV"
     "$CONVERT_VENV/bin/pip" install -q -r "$LLAMA_DIR/requirements/requirements-convert_hf_to_gguf.txt"
+    touch "$CONVERT_VENV/.ready"
   fi
   PYTHONPATH="$LLAMA_DIR/gguf-py" "$CONVERT_VENV/bin/python" "$LLAMA_DIR/convert_hf_to_gguf.py" "$SRC" \
     --outtype bf16 --no-mtp --outfile Swift-1.5-Qwen3.8-27B-BF16.gguf.part
@@ -79,16 +83,22 @@ fi
 
 # 4. DFlash2 drafter at Q4_0 (the fastest of the drafter formats tested on gfx1030; the drafter's precision
 #    does not change output, only acceptance)
-[ -f dflash-Qwen3.8-27B-Q4_0.gguf ] ||
-  "$BIN/llama-quantize" dflash-Qwen3.8-27B-BF16.gguf dflash-Qwen3.8-27B-Q4_0.gguf Q4_0 "$THREADS"
+if [ ! -f dflash-Qwen3.8-27B-Q4_0.gguf ]; then
+  "$BIN/llama-quantize" dflash-Qwen3.8-27B-BF16.gguf dflash-Qwen3.8-27B-Q4_0.gguf.part Q4_0 "$THREADS"
+  mv dflash-Qwen3.8-27B-Q4_0.gguf.part dflash-Qwen3.8-27B-Q4_0.gguf
+fi
 
 # 5. reduced draft vocabulary: each drafter's LM head becomes the 65536 most likely rows of the
 #    model's own output projection plus a d2t map. Several times cheaper per step, same output.
-VOCAB="$PYTHON $LLAMA_DIR/scripts/draft-vocab/build-draft-vocab.py"
-[ -f dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf ] ||
-  $VOCAB dflash-Qwen3.8-27B-Q4_0.gguf Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf
-[ -f mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf ] ||
-  $VOCAB mtp-Qwen3.8-27B-Q4_0.gguf Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf
+VOCAB=("$PYTHON" "$LLAMA_DIR/scripts/draft-vocab/build-draft-vocab.py")
+if [ ! -f dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf ]; then
+  "${VOCAB[@]}" dflash-Qwen3.8-27B-Q4_0.gguf Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf.part
+  mv dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf.part dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf
+fi
+if [ ! -f mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf ]; then
+  "${VOCAB[@]}" mtp-Qwen3.8-27B-Q4_0.gguf Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf.part
+  mv mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf.part mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf
+fi
 
 sha256sum Swift-1.5-Qwen3.8-27B-Q4_K_XL-noIQ.gguf dflash-Qwen3.8-27B-Q4_0-d2t64k-swift15xl.gguf \
   mtp-Qwen3.8-27B-d2t64k-swift15xl.gguf

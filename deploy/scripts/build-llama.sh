@@ -34,11 +34,13 @@ fi
 # Ubuntu's multiarch layout hides the HIP cmake package, hence the explicit compiler, device
 # library and package paths.
 export ROCM_PATH=/usr HIP_PATH=/usr
-CC=$LLVM/bin/clang CXX=$LLVM/bin/clang++ \
+bitcode_dirs=("$LLVM"/lib/clang/*/amdgcn/bitcode)
+[ -d "${bitcode_dirs[0]}" ] || { echo "amdgcn bitcode not found under $LLVM" >&2; exit 1; }
+CC="$LLVM/bin/clang" CXX="$LLVM/bin/clang++" \
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1030 -DGGML_HIP_ROCWMMA_FATTN=OFF \
-  -DCMAKE_HIP_COMPILER=$LLVM/bin/clang++ \
-  -DCMAKE_HIP_FLAGS="--rocm-path=/usr --rocm-device-lib-path=$(ls -d $LLVM/lib/clang/*/amdgcn/bitcode | head -1)" \
+  -DCMAKE_HIP_COMPILER="$LLVM/bin/clang++" \
+  -DCMAKE_HIP_FLAGS="--rocm-path=/usr --rocm-device-lib-path=${bitcode_dirs[0]}" \
   -DCMAKE_HIP_COMPILER_ROCM_LIB=/usr/lib/x86_64-linux-gnu \
   -DCMAKE_HIP_LIBRARY_ARCHITECTURE=x86_64-linux-gnu \
   -DCMAKE_PREFIX_PATH=/usr/lib/x86_64-linux-gnu/cmake \

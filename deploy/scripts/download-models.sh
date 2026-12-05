@@ -20,10 +20,27 @@ FILES=(
 
 mkdir -p "$MODELS"
 cd "$MODELS"
-auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+curl_auth() {
+  if [ -n "${HF_TOKEN:-}" ]; then
+    curl "$@" -K <(printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN")
+  else
+    curl "$@"
+  fi
+}
 for f in "${FILES[@]}"; do
+  if [ "$f" = "SHA256SUMS" ]; then
+    echo "== $f"
+    curl_auth -fL -o "$f.part" "https://huggingface.co/$HF_REPO/resolve/main/$f"
+    mv "$f.part" "$f"
+    continue
+  fi
+  if [ -f "$f" ]; then
+    echo "have $f"
+    continue
+  fi
   echo "== $f"
-  # -C - resumes an interrupted download
-  curl -fL -C - ${auth[@]+"${auth[@]}"} -o "$f" "https://huggingface.co/$HF_REPO/resolve/main/$f"
+  # -C - resumes an interrupted .part download without hitting HTTP 416 on completed files
+  curl_auth -fL -C - -o "$f.part" "https://huggingface.co/$HF_REPO/resolve/main/$f"
+  mv "$f.part" "$f"
 done
 sha256sum -c SHA256SUMS
