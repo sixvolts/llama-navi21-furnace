@@ -83,21 +83,22 @@ attention:
 |---|---|---|
 | pp512 | 2015 t/s | 1977 t/s (fa off; fa on aborts) |
 | tg128 | 63.5 t/s | 62.8 t/s (fa off) |
-| pp512 / tg128 at 32k depth | 901 / 52.7 t/s | |
-| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 98.0 t/s (58.7 without) | |
-| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 94.2 t/s (60.8 without) | |
+| pp512 / tg128 at 32k depth | 1228 / 54.3 t/s | |
+| MTP (2 tokens), server, 6-prompt mean, temperature 0 | 99.5 t/s (62.0 without) | |
+| MTP (2 tokens), server, 6-prompt mean, temperature 1.0 | 99.6 t/s (62.2 without) | |
 
 The model code is upstream's (`qwen4exp`, with the final Qwen4 commit
 [#33626](https://github.com/ggml-org/llama.cpp/pull/33626)), plus two upstream commits picked for
-RDNA2 decode (+4.5%). The setup (download, server flags, VRAM by context, thinking control) is in
+RDNA2 decode (+4.5%), and a loader change that keeps the n-gram table in the page cache (below).
+The setup (download, server flags, VRAM by context, thinking control) is in
 [deploy/QWEN4.md](deploy/QWEN4.md).
 
 ## What is changed relative to upstream
 
 The fork tracks upstream `master` (last merged at af5c58347, 2026-11-24, together with DSpark from
 [#32218](https://github.com/ggml-org/llama.cpp/pull/32218)).
-Everything below is scoped to HIP / RDNA2 or to the speculative-decoding code and leaves other
-backends and GPUs byte-for-byte unchanged.
+Everything below is scoped to HIP / RDNA2, to the speculative-decoding code, or to loading models
+with lazily read tensors, and leaves other backends and GPUs byte-for-byte unchanged.
 
 **Flash attention (tile kernel, `ggml/src/ggml-cuda/fattn-*.cuh`)**
 - Occupancy is computed from the kernel's registers and LDS against the WGP instead of HIP's
@@ -147,6 +148,14 @@ backends and GPUs byte-for-byte unchanged.
   1750 launches per token instead of 2800. Decode is launch-bound on this model, so this is
   most of the 2x over upstream.
 - DSpark: greedy drafts skip the drafter's top-k sampling chain.
+
+**Model loading (`src/llama-model-loader.cpp`, `src/llama-mmap.cpp`)**
+- Models with a lazily read tensor (Qwen4's 11.5 GB n-gram table): with `--load-mode auto` and at
+  most 2 GiB of other weights on the CPU, the other weights are read from the file instead of
+  mapped and dropped from the page cache after upload, and the table is read into the page cache
+  on a background thread. Mapping them filled the page cache and evicted the table, so prefill
+  read rows from disk (1100 instead of 2000 t/s on a new prompt). Same weights, same results;
+  `LLAMA_LAZY_PREFETCH=0` restores the mapped load.
 
 **Chat formats**
 - Cohere Command A (`cohere2`) tool-call and thinking parsing (`common/parsers/cohere2.cpp`).

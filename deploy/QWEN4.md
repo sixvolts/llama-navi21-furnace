@@ -2,7 +2,7 @@
 
 [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on a single V620, with
 Unsloth's UD-Q4_K_XL GGUF and the model's built-in MTP head as the speculative drafter: about
-63 t/s plain decode, 94-98 t/s on average with MTP, 2000 t/s prefill, and up to 256k context on the
+63 t/s plain decode, about 100 t/s on average with MTP, 2000 t/s prefill, and up to 256k context on the
 card. The n-gram embedding table ("engram", 11.5 GB) stays in system RAM.
 
 The same model on an Instinct MI50 (gfx906) with the sibling fork is described in
@@ -94,8 +94,18 @@ The machine needs about 12 GB of free RAM beyond what else it runs, for the tabl
   --host 127.0.0.1 --port 8080
 ```
 
-and open `http://127.0.0.1:8080`. The first request after start is slow while GPU kernels are
-prepared and the n-gram table is read from disk; later ones run at full speed.
+and open `http://127.0.0.1:8080`. The first request after start is slower while GPU kernels are
+prepared.
+
+The n-gram table is read row by row, a few rows per token, so prefill is fast only while the table
+is in RAM (the page cache): a row that is not costs one disk read. The fork's loader takes care of
+that: it reads the other weights from the file instead of memory-mapping them and drops them from
+the page cache once they are on the card, then reads the table into the page cache in the
+background. That takes 10-30 s after the server is up, depending on the disk; requests in that
+window prefill more slowly. `LLAMA_LAZY_PREFETCH=0` turns this off. Stock upstream maps the 24.7 GB
+model file; unless the machine's RAM holds both files (36 GB) besides everything else, that pushes
+the table out of the page cache, and prefill then reads rows from disk until a prompt's rows have
+been read once.
 
 - **Context.** VRAM with the MTP head loaded (`rocm-smi`):
 
@@ -118,35 +128,35 @@ already in the context):
 
 | depth | pp512 t/s | tg128 t/s |
 |---|---|---|
-| 0 | 2015 | 63.5 |
-| 8k | 1150-1750 | 57.5-59.3 |
-| 32k | 901 | 52.7 |
-| 250k | 295 | 29.4 |
+| 0 | 2013 | 63.6 |
+| 8k | 1754 | 59.8 |
+| 32k | 1228 | 54.3 |
+| 250k | 323 | 30.1 |
 
-Prefill at depth varies between runs of the same build (at 8k, some runs measure about 1150 t/s
-and some about 1750, with nothing else changed); depth 0 is steady.
+All rows are with the n-gram table in the page cache (section 3); with it read from disk instead,
+the same card measured about 1100 t/s at depth 0 and at 8k.
 
 With MTP (`llama-server`, 256-token replies, thinking off, 6 prompts, 2 runs each; `rag` quotes
 from a document in the prompt, `code_edit` rewrites code it was given):
 
 | MTP draft | temp | math | code | list | prose | code_edit | rag | mean | accepted |
 |---|---|---|---|---|---|---|---|---|---|
-| none | 0 | 60.9 | 57.0 | 52.2 | 59.5 | 61.6 | 60.9 | 58.7 | |
-| 1 | 0 | 91.7 | 92.0 | 95.6 | 81.7 | 93.8 | 93.0 | 91.3 | 93% |
-| 2 | 0 | 96.6 | 96.3 | 99.3 | 75.4 | 109.8 | 110.5 | 98.0 | 68% |
-| 3 | 0 | 86.1 | 87.6 | 88.3 | 70.4 | 110.7 | 112.3 | 92.6 | 50% |
-| adaptive up to 4 | 0 | 84.0 | 84.5 | 87.0 | 67.2 | 93.6 | 99.5 | 86.0 | 58% |
-| none | 1.0 | 60.0 | 61.3 | 62.3 | 58.1 | 61.9 | 61.2 | 60.8 | |
-| 1 | 1.0 | 89.5 | 91.2 | 96.3 | 73.4 | 94.5 | 93.4 | 89.7 | 88% |
-| 2 | 1.0 | 97.8 | 91.2 | 100.5 | 59.9 | 107.2 | 108.7 | 94.2 | 67% |
-| 3 | 1.0 | 93.7 | 89.0 | 90.4 | 65.4 | 108.2 | 108.1 | 92.5 | 49% |
-| adaptive up to 4 | 1.0 | 88.1 | 80.3 | 86.0 | 65.1 | 96.4 | 98.7 | 85.8 | 57% |
+| none | 0 | 62.2 | 62.2 | 62.2 | 62.2 | 61.9 | 61.4 | 62.0 | |
+| 1 | 0 | 93.1 | 92.7 | 96.2 | 84.2 | 94.7 | 93.6 | 92.4 | 93% |
+| 2 | 0 | 98.1 | 97.1 | 101.0 | 77.8 | 111.0 | 112.1 | 99.5 | 68% |
+| 3 | 0 | 92.6 | 93.0 | 90.3 | 72.0 | 112.3 | 114.3 | 95.7 | 50% |
+| adaptive up to 4 | 0 | 85.9 | 85.8 | 84.5 | 67.7 | 101.5 | 101.9 | 87.9 | 55% |
+| none | 1.0 | 62.4 | 62.4 | 62.4 | 62.3 | 62.0 | 61.6 | 62.2 | |
+| 1 | 1.0 | 92.1 | 92.9 | 97.0 | 76.7 | 95.6 | 94.5 | 91.4 | 88% |
+| 2 | 1.0 | 101.6 | 97.1 | 101.5 | 75.4 | 110.2 | 111.6 | 99.6 | 67% |
+| 3 | 1.0 | 96.1 | 91.3 | 90.7 | 68.1 | 109.7 | 109.9 | 94.3 | 49% |
+| adaptive up to 4 | 1.0 | 88.8 | 84.3 | 86.8 | 65.5 | 97.2 | 100.8 | 87.2 | 56% |
 
 Temperature 1.0 used the model card's sampling (top-p 0.95, top-k 20). The MTP head accepts about
 90% of its first token, so even a 1-token draft gains about 50%. Free-form prose gains least.
 
 Compared with an MI50 on the sibling fork, the V620 prefills about twice as fast (2015 against
-860-1120 t/s) and decodes slower (63 against 75 t/s): decode of a 3B-active model is mostly
+1120 t/s) and decodes slower (64 against 78 t/s): decode of a 3B-active model is mostly
 memory bandwidth, and the V620 has 512 GB/s against the MI50's 1 TB/s.
 
 ## 5. Settings
@@ -174,7 +184,7 @@ faster.
 
 | symptom | cause |
 |---|---|
-| prefill much slower than above (for example 1300 instead of 2000 t/s) | the n-gram table is not in the page cache and rows come from disk: the machine is short of free RAM, or the server runs under a memory limit (for example `systemd-run -p MemoryMax=...`) of less than about 16 GB. The table's page cache counts against such a limit |
+| prefill much slower than above | the n-gram table is not in the page cache and rows come from disk: within 10-30 s of start (section 3), the machine is short of free RAM (the table needs 11.5 GB), the server runs under a memory limit (for example `systemd-run -p MemoryMax=...`) of less than about 16 GB, since the table's page cache counts against it, or `LLAMA_LAZY_PREFETCH=0` is set |
 | request fails with `Conflicting thinking settings` | `reasoning_effort: "off"`: use `enable_thinking: false` instead (section 5) |
 | abort in `fattn-common.cuh`: `GGML_ASSERT(max_blocks_per_sm > 0)` | an upstream build with `-fa on`; this fork fixes it |
 | two servers on one machine get killed by the OOM killer | each llama-server keeps a prompt cache of up to 8 GiB in RAM by default: add `--cache-ram 0` (or a smaller value) |
