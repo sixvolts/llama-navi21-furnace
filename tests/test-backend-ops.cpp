@@ -4650,6 +4650,7 @@ struct test_conv_store : public test_case {
     const int64_t d_conv;
     const int64_t n_tokens;
     const int64_t n_seqs;
+    const bool    inplace;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4659,17 +4660,19 @@ struct test_conv_store : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_ch, d_conv, n_tokens, n_seqs);
+        return VARS_TO_STR5(n_ch, d_conv, n_tokens, n_seqs, inplace);
     }
 
-    test_conv_store(int64_t n_ch = 1024, int64_t d_conv = 4, int64_t n_tokens = 1, int64_t n_seqs = 1)
-        : n_ch(n_ch), d_conv(d_conv), n_tokens(n_tokens), n_seqs(n_seqs) {}
+    test_conv_store(int64_t n_ch = 1024, int64_t d_conv = 4, int64_t n_tokens = 1, int64_t n_seqs = 1, bool inplace = false)
+        : n_ch(n_ch), d_conv(d_conv), n_tokens(n_tokens), n_seqs(n_seqs), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_past = d_conv - 1;
         // the state of 2*n_ch channels per sequence, this convolution at channel offset n_ch
         ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*2*n_ch, n_seqs + 1);
-        ggml_tensor * history = ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*2*n_ch, n_seqs), n_past, 2*n_ch, n_seqs), 1.0f);
+        ggml_tensor * history = inplace
+            ? ggml_view_3d(ctx, state, n_past, 2*n_ch, n_seqs, n_past*sizeof(float), state->nb[1], state->nb[1])
+            : ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*2*n_ch, n_seqs), n_past, 2*n_ch, n_seqs), 1.0f);
         ggml_tensor * cur     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
         ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
 
@@ -4699,6 +4702,7 @@ struct test_conv_fold : public test_case {
     const int64_t n_tokens;
     const int64_t n_seqs;
     const bool    post_add;
+    const bool    inplace;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4708,17 +4712,19 @@ struct test_conv_fold : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_ch, n_tokens, n_seqs, post_add);
+        return VARS_TO_STR5(n_ch, n_tokens, n_seqs, post_add, inplace);
     }
 
-    test_conv_fold(int64_t n_ch = 2304, int64_t n_tokens = 1, int64_t n_seqs = 1, bool post_add = false)
-        : n_ch(n_ch), n_tokens(n_tokens), n_seqs(n_seqs), post_add(post_add) {}
+    test_conv_fold(int64_t n_ch = 2304, int64_t n_tokens = 1, int64_t n_seqs = 1, bool post_add = false, bool inplace = false)
+        : n_ch(n_ch), n_tokens(n_tokens), n_seqs(n_seqs), post_add(post_add), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t d_conv = 4;
         const int64_t n_past = d_conv - 1;
         ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs + 1);
-        ggml_tensor * history = ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs), n_past, n_ch, n_seqs), 1.0f);
+        ggml_tensor * history = inplace
+            ? ggml_view_3d(ctx, state, n_past, n_ch, n_seqs, n_past*sizeof(float), state->nb[1], state->nb[1])
+            : ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_past*n_ch, n_seqs), n_past, n_ch, n_seqs), 1.0f);
         ggml_tensor * cur     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
         ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, n_ch);
         ggml_tensor * res     = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, n_tokens*n_seqs), 1.0f);
@@ -12997,8 +13003,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 2, 3, 4, 32}) {
         for (int64_t n_ch : { 128, 2304 }) {
             for (int64_t n_seqs : { 1, 2, 3 }) {
-                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, false));
-                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, true));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, false, false));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, true,  false));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, false, true));
+                test_cases.emplace_back(new test_conv_fold(n_ch, n_tok, n_seqs, true,  true));
             }
         }
     }
@@ -13034,8 +13042,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tok : {1, 2, 9, 40, 512}) {
         for (int64_t n_seqs : {1, 3}) {
-            test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs));
-            test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs));
+            test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs, false));
+            test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs, false));
+            if (n_tok <= 32) {
+                test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs, true));
+                test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs, true));
+            }
         }
     }
     for (int64_t n_tok : {1, 3, 40}) {

@@ -74,10 +74,53 @@ static __global__ void conv_store_tiled_f32(
     }
 }
 
+// exact in-place conv_store (a and state are the same [n_a, nch, n_s] slice, n_a == n_cols <= 8):
+// one thread per (channel, seq) reads a into registers before overwriting state
+static __global__ void conv_store_inplace_f32(
+        const char * a, const char * __restrict__ b, float * __restrict__ cat, char * state,
+        const int ne0, const int nch, const int n_s, const int n_a,
+        const int64_t a_nb1, const int64_t a_nb2,
+        const int64_t b_nb0, const int64_t b_nb1, const int64_t b_nb2,
+        const int col0, const int n_cols, const int64_t s_nb1) {
+    const int64_t idx = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (idx >= (int64_t) nch*n_s) {
+        return;
+    }
+    const int c  = (int) (idx % nch);
+    const int i2 = (int) (idx / nch);
+    const float * ac = (const float *) (a + (int64_t) c*a_nb1 + (int64_t) i2*a_nb2);
+    float h[8];
+    for (int j = 0; j < n_a; ++j) {
+        h[j] = ac[j];
+    }
+    float * cat_row = cat + idx*ne0;
+    float * st_row  = (float *) (state + (int64_t) i2*s_nb1) + (int64_t) c*n_cols;
+    for (int i0 = 0; i0 < ne0; ++i0) {
+        const float v = i0 < n_a ? h[i0] : *(const float *) (b + (int64_t) (i0 - n_a)*b_nb0 + (int64_t) c*b_nb1 + (int64_t) i2*b_nb2);
+        cat_row[i0] = v;
+        const int j0 = i0 - col0;
+        if (j0 >= 0 && j0 < n_cols) {
+            st_row[j0] = v;
+        }
+    }
+}
+
 void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_conv_store_args & p) {
     const ggml_tensor * cat = p.cat;
     const ggml_tensor * st  = p.state;
     GGML_ASSERT(ggml_nelements(st) <= INT32_MAX);
+    if (p.a->data == st->data) {
+        GGML_ASSERT(p.a->ne[0] == p.n_cols && p.n_cols <= 8);
+        const int64_t n = cat->ne[1]*cat->ne[2];
+        const int block = 256;
+        conv_store_inplace_f32<<<(n + block - 1)/block, block, 0, ctx.stream()>>>(
+            (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, (char *) st->data,
+            (int) cat->ne[0], (int) cat->ne[1], (int) cat->ne[2], (int) p.a->ne[0],
+            p.a->nb[1], p.a->nb[2], p.b->nb[0], p.b->nb[1], p.b->nb[2],
+            (int) p.col0, (int) p.n_cols, st->nb[1]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (cat->ne[0] >= 32) {
         const int64_t gy = (cat->ne[1] + 31)/32;
         const int64_t gz = cat->ne[2];

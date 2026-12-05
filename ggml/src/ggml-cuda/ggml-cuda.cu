@@ -5437,6 +5437,17 @@ static int ggml_cuda_match_ctl_prep(const ggml_cgraph * cgraph, int i, ggml_cuda
     return last;
 }
 
+// true when conv history `a` [n_a, nch, n_s] and conv state target `st` [n_a*nch, n_s] occupy the exact same
+// per-(channel, seq) slices in the recurrent cache (in-place recurrent state reads, 8016dbf76)
+static bool ggml_cuda_conv_store_exact_inplace(const ggml_tensor * a, const ggml_tensor * st) {
+    return a->data == st->data &&
+        a->type == GGML_TYPE_F32 && st->type == GGML_TYPE_F32 &&
+        a->nb[0] == sizeof(float) && a->nb[1] == (size_t) a->ne[0]*sizeof(float) &&
+        st->nb[0] == sizeof(float) && st->ne[0] == a->ne[0]*a->ne[1] &&
+        st->ne[1] == a->ne[2] && st->ne[2] == 1 && st->ne[3] == 1 &&
+        (a->ne[2] == 1 || st->nb[1] == a->nb[2]);
+}
+
 // CONCAT(a, b) along dim 0 followed by the CPY of its columns [col0, col0 + n_cols) to the recurrent state
 // (build_conv_state_store); returns the index of the CPY or -1
 static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cuda_conv_store_args & p) {
@@ -5472,10 +5483,10 @@ static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cu
             (cat->ne[0] >= 32 ? ((cat->ne[1] + 31)/32 > 65535 || cat->ne[2] > 65535) : ggml_nelements(cat) > INT32_MAX)) {
         return -1;
     }
-    for (const ggml_tensor * in : { a, b }) {
-        if (ggml_cuda_tensors_overlap(cat, in) || ggml_cuda_tensors_overlap(st, in)) {
-            return -1;
-        }
+    const bool inplace_a = ggml_cuda_conv_store_exact_inplace(a, st) && a->ne[0] == n_cols && n_cols <= 8 && cat->ne[0] <= 36;
+    if (ggml_cuda_tensors_overlap(cat, a) || ggml_cuda_tensors_overlap(cat, b) || ggml_cuda_tensors_overlap(st, b) ||
+            (ggml_cuda_tensors_overlap(st, a) && !inplace_a)) {
+        return -1;
     }
     if (ggml_cuda_tensors_overlap(cat, st)) {
         return -1;
@@ -6117,11 +6128,16 @@ static int ggml_cuda_conv_fold_match(const ggml_cgraph * cgraph, const int j, co
         *res2 = nullptr;
     }
     const ggml_tensor * out = cgraph->nodes[l2 > 0 ? l2 : l];
-    // the state is written while the rest is read, the output while a and b are read
-    for (const ggml_tensor * t : { a, b, w, *res, *res2, out }) {
+    // the state is written while the rest is read, the output while a and b are read; exact in-place (a == st)
+    // is safe because each thread reads its 3 floats of a into registers before overwriting the same 3 floats in st
+    const bool inplace_a = ggml_cuda_conv_store_exact_inplace(a, st);
+    for (const ggml_tensor * t : { b, w, *res, *res2, out }) {
         if (t && ggml_cuda_tensors_overlap(st, t)) {
             return -1;
         }
+    }
+    if (ggml_cuda_tensors_overlap(st, a) && !inplace_a) {
+        return -1;
     }
     if (ggml_cuda_tensors_overlap(out, a) || ggml_cuda_tensors_overlap(out, b)) {
         return -1;
