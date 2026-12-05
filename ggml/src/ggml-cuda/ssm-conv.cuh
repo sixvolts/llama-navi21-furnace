@@ -28,7 +28,7 @@ struct ggml_cuda_ssm_conv_fold_args {
     const float * res2 = nullptr; // optional, as res
     float       * dst  = nullptr; // as res
     float       * st   = nullptr; // channel c, column j: st + c*3 + j + s*st_s
-    int a_s1 = 0, a_s2 = 0, b_s0 = 0, b_s1 = 0, b_s2 = 0, w_s1 = 0, st_s = 0;
+    int64_t a_s1 = 0, a_s2 = 0, b_s0 = 0, b_s1 = 0, b_s2 = 0, w_s1 = 0, st_s = 0;
     int nch = 0, n_t = 0, n_s = 0;
     float scale = 1.0f, bias = 0.0f;
 };

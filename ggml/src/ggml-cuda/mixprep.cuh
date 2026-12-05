@@ -50,7 +50,9 @@ static inline bool ggml_cuda_mix_prep_clash(const ggml_cuda_mix_prep_args & a, c
     }
     for (int r = 0; r < a.nstates; ++r) {
         for (int q = 0; q < b.nstates; ++q) {
-            if (hit(a.srcs.raw[r], a.ntok*a.ncols, b.srcs.raw[q], b.ntok*b.ncols) || hit(a.srcs.raw[r], a.ntok*a.ncols, b.norm, nb)) {
+            if (hit(a.srcs.raw[r], a.ntok*a.ncols, b.srcs.raw[q], b.ntok*b.ncols) ||
+                hit(a.srcs.raw[r], a.ntok*a.ncols, b.norm, nb) ||
+                hit(a.srcs.raw[r], a.ntok*a.ncols, b.trans, nb)) {
                 return true;
             }
         }

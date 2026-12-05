@@ -24,7 +24,7 @@ static __global__ void conv_store_f32(
     const int j0 = i0 - col0;
     if (j0 >= 0 && j0 < n_cols) {
         // element order of the copied view, unravelled over the state view
-        const uint32_t l  = j0 + n_cols*(i1 + nch*i2);
+        const uint32_t l  = (uint32_t) (j0 + (int64_t) n_cols*(i1 + (int64_t) nch*i2));
         const uint2    e0 = fast_div_modulo(l, s_ne0);
         const uint2    e1 = fast_div_modulo(e0.x, s_ne1);
         *(float *) (state + e0.y*s_nb0 + e1.y*s_nb1 + e1.x*s_nb2) = v;
@@ -65,7 +65,7 @@ static __global__ void conv_store_tiled_f32(
             cat[((int64_t) i2*nch + c)*ne0 + i0] = v;
             const int j0 = i0 - col0;
             if (j0 >= 0 && j0 < n_cols) {
-                const uint32_t l  = j0 + n_cols*(c + nch*i2);
+                const uint32_t l  = (uint32_t) (j0 + (int64_t) n_cols*(c + (int64_t) nch*i2));
                 const uint2    e0 = fast_div_modulo(l, s_ne0);
                 const uint2    e1 = fast_div_modulo(e0.x, s_ne1);
                 *(float *) (state + e0.y*s_nb0 + e1.y*s_nb1 + e1.x*s_nb2) = v;
@@ -77,8 +77,12 @@ static __global__ void conv_store_tiled_f32(
 void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_conv_store_args & p) {
     const ggml_tensor * cat = p.cat;
     const ggml_tensor * st  = p.state;
+    GGML_ASSERT(ggml_nelements(st) <= INT32_MAX);
     if (cat->ne[0] >= 32) {
-        const dim3 grid((cat->ne[0] + 31)/32, (cat->ne[1] + 31)/32, cat->ne[2]);
+        const int64_t gy = (cat->ne[1] + 31)/32;
+        const int64_t gz = cat->ne[2];
+        GGML_ASSERT(gy <= 65535 && gz <= 65535);
+        const dim3 grid((cat->ne[0] + 31)/32, gy, gz);
         conv_store_tiled_f32<<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
             (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, (char *) st->data,
             (int) cat->ne[0], (int) cat->ne[1], (int) p.a->ne[0],
@@ -89,7 +93,7 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         return;
     }
     const int64_t k = ggml_nelements(cat);
-    GGML_ASSERT(k <= UINT32_MAX);
+    GGML_ASSERT(k <= INT32_MAX);
     const int block = 256;
     conv_store_f32<<<(k + block - 1)/block, block, 0, ctx.stream()>>>(
         (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, (char *) st->data, k,

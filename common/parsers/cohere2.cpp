@@ -29,9 +29,10 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
     const std::string RESP_START   = "<|START_RESPONSE|>";
     const std::string RESP_END     = "<|END_RESPONSE|>";
 
-    const bool has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
-    const bool extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    const bool include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    const bool include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     // With tools the template leaves generation open after <|CHATBOT_TOKEN|>; without tools
     // it primes <|START_RESPONSE|> directly.
@@ -44,26 +45,42 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
         auto gen = p.literal(data.generation_prompt);
         auto end = p.end();
 
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
-            if (response_primed) {
-                return gen + p.content(p.until(RESP_END)) + p.literal(RESP_END) + end;
-            }
-            return gen + p.choice({
-                p.literal(RESP_START) + p.content(p.until(RESP_END)) + p.literal(RESP_END),
-                p.content(p.rest()),
-            }) + end;
-        }
-
         auto reasoning = p.eps();
         if (extract_reasoning && inputs.enable_thinking) {
-            reasoning = p.optional(p.literal(THINK_START) + p.reasoning(p.until(THINK_END)) + p.literal(THINK_END));
+            reasoning = p.optional(p.literal(THINK_START) +
+                                   p.reasoning(p.until_one_of({ THINK_END, RESP_START, ACTION_START })) +
+                                   p.optional(p.literal(THINK_END)) + p.space());
         } else if (extract_reasoning) {
-            reasoning = p.optional(p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END));
+            reasoning = p.optional(p.literal(THINK_START) +
+                                   p.until_one_of({ THINK_END, RESP_START, ACTION_START }) +
+                                   p.optional(p.literal(THINK_END)) + p.space());
+        } else {
+            reasoning = p.optional(p.atomic(p.content(p.literal(THINK_START))) +
+                                   p.content(p.until_one_of({ THINK_END, RESP_START, ACTION_START }) +
+                                             p.optional(p.literal(THINK_END))) + p.space());
+        }
+
+        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+            if (response_primed) {
+                auto primed_body = has_response_format
+                    ? p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema))
+                    : p.content(p.until(RESP_END));
+                return gen + primed_body + p.optional(p.literal(RESP_END)) + end;
+            }
+            auto resp_body = has_response_format
+                ? p.optional(p.literal(RESP_START)) +
+                    p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                    p.optional(p.literal(RESP_END))
+                : p.choice({
+                    p.literal(RESP_START) + p.content(p.until(RESP_END)) + p.optional(p.literal(RESP_END)),
+                    p.content(p.rest()),
+                });
+            return gen + reasoning + resp_body + end;
         }
 
         auto tools_parser = p.standard_json_tools(
             ACTION_START, ACTION_END, inputs.tools,
-            /* parallel_tool_calls = */ true,
+            /* parallel_tool_calls = */ inputs.parallel_tool_calls,
             /* force_tool_calls    = */ inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED,
             /* name_key            = */ "tool_name",
             /* args_key            = */ "parameters",
@@ -71,21 +88,24 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
             /* function_is_key     = */ false,
             /* call_id_key         = */ "",
             /* gen_call_id_key     = */ "tool_call_id",
-            /* parameters_order    = */ {});
+            /* parameters_order    = */ { "tool_call_id", "tool_name", "parameters" });
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
             return gen + reasoning + p.space() + tools_parser + end;
         }
         // Content-first, then optional tool action (avoids non-backtracking choice on the
-        // tool-section trigger). The response may be <|START_RESPONSE|>-wrapped or bare;
-        // strip a leading wrapper token and let content run up to any tool action.
-        auto content_before = p.optional(p.literal(RESP_START)) + p.content(p.until(ACTION_START));
-        return gen + reasoning + p.space() + content_before + p.optional(tools_parser) + end;
+        // tool-section trigger). The response may be <|START_RESPONSE|>...<|END_RESPONSE|>
+        // wrapped or bare; strip wrapper tokens and let content run up to any tool action.
+        auto content_before = p.choice({
+            p.literal(RESP_START) + p.content(p.until_one_of({ RESP_END, ACTION_START })) + p.optional(p.literal(RESP_END)),
+            p.content(p.until(ACTION_START)),
+        });
+        return gen + reasoning + content_before + p.optional(p.space() + tools_parser) + end;
     });
 
 
     if (include_grammar) {
-        data.grammar_lazy = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar_lazy = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });

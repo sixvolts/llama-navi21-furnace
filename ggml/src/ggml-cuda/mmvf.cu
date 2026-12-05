@@ -480,15 +480,9 @@ static __global__ void mul_mat_vec_bf16_warp_rows(
         w[v] = sumf;
     }
     if (nvw > 1) {
-        // lanes 0..nvw-1 of the second warp_reduce_sum hold the warp sums, the other lanes 0; offsets 16 and 8
-        // pair lanes 0..7 with zero lanes
+        // replay HIP warp_reduce_sum ascending DPP stages (1, 2, 4) then zero-paired stages
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            w[v] = w[v] + 0.0f;
-            w[v] = w[v] + 0.0f;
-        }
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = 1; off <= 4; off <<= 1) {
             float nxt[8];
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
@@ -498,6 +492,11 @@ static __global__ void mul_mat_vec_bf16_warp_rows(
             for (int v = 0; v < 8; ++v) {
                 w[v] = nxt[v];
             }
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            w[v] = w[v] + 0.0f;
+            w[v] = w[v] + 0.0f;
         }
     }
     if (lane != 0) {
@@ -520,15 +519,15 @@ struct ggml_cuda_mmvf_group_args {
 // mul_mat_vec_f<float, float, ncols_dst, block_size> without fusion, ids, channels or samples, for member
 // blockIdx.y: the same loop, butterfly and cross-warp reduction, so the same sums
 template <int ncols_dst, int block_size>
-static __global__ void mul_mat_vec_f32_group(const ggml_cuda_mmvf_group_args g, const int ncols2, const int stride_row,
-        const int stride_col_y2, const int stride_col_dst) {
+static __global__ void mul_mat_vec_f32_group(const ggml_cuda_mmvf_group_args g, const int ncols2, const int64_t stride_row,
+        const int64_t stride_col_y2, const int64_t stride_col_dst) {
     const int row = blockIdx.x;
     const int m   = blockIdx.y;
     const int tid = threadIdx.x;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    const float * GGML_CUDA_RESTRICT x   = g.x[m] + row*stride_row;
+    const float * GGML_CUDA_RESTRICT x   = g.x[m] + (int64_t) row*stride_row;
     const float * GGML_CUDA_RESTRICT y   = g.y[m];
     float       * GGML_CUDA_RESTRICT dst = g.dst[m];
 

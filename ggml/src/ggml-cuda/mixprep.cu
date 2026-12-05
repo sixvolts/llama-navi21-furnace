@@ -300,7 +300,27 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
                     }
                     lanes[l] = acc;
                 }
-                // the xor butterfly of warp_reduce_sum: offsets 16 and 8 pair these lanes with zero lanes
+                // replay warp_reduce_sum<32>: HIP uses ascending DPP stages (1, 2, 4) then two zero-paired stages
+                // (row_ror:8, swap16); CUDA uses descending XOR butterfly (16, 8, 4, 2, 1)
+#ifdef GGML_USE_HIP
+#pragma unroll
+                for (int off = 1; off <= 4; off <<= 1) {
+                    float nxt[8];
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        nxt[l] = lanes[l] + lanes[l ^ off];
+                    }
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        lanes[l] = nxt[l];
+                    }
+                }
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    lanes[l] = lanes[l] + 0.0f;
+                    lanes[l] = lanes[l] + 0.0f;
+                }
+#else
 #pragma unroll
                 for (int l = 0; l < 8; ++l) {
                     lanes[l] = lanes[l] + 0.0f;
@@ -318,6 +338,7 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
                         lanes[l] = nxt[l];
                     }
                 }
+#endif
                 r = lanes[0];
             }
             out[j*E + e] = r;
@@ -326,6 +347,8 @@ static __global__ void __launch_bounds__(1024, 1) mix_attn_f32(const ggml_cuda_m
 }
 
 void ggml_cuda_op_mix_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_mix_attn_args & a) {
+    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].warp_size == 32);
+    GGML_ASSERT(a.out_order != 0 || a.nstates % 2 == 0);
     GGML_ASSERT(a.nstates <= GGML_CUDA_MIX_PREP_MAX_STATES && a.nq <= GGML_CUDA_MIX_ATTN_MAX_Q && a.ncols % 4 == 0 && a.ncols/4 <= 1024);
     const dim3 grid(a.ntok, 1, 1);
     const size_t smem = a.nstates*a.ncols*sizeof(float);

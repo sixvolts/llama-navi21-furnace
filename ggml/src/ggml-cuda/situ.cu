@@ -54,7 +54,7 @@ void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_cuda_situ_arg
     const ggml_tensor * u = a.up;
 
     const int64_t k = ggml_nelements(a.dst);
-    GGML_ASSERT(k <= UINT32_MAX);
+    GGML_ASSERT(k <= INT32_MAX);
 
     const int block = 256;
     const int n_tail_blocks = yq ? (int) (ggml_nrows(a.dst)*((GGML_PAD(g->ne[0], MATRIX_ROW_PADDING) - g->ne[0]) / QK8_1)) : 0;
