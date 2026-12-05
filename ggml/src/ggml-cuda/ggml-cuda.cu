@@ -5483,7 +5483,7 @@ static int ggml_cuda_match_conv_store(const ggml_cgraph * cgraph, int i, ggml_cu
             (cat->ne[0] >= 32 ? ((cat->ne[1] + 31)/32 > 65535 || cat->ne[2] > 65535) : ggml_nelements(cat) > INT32_MAX)) {
         return -1;
     }
-    const bool inplace_a = ggml_cuda_conv_store_exact_inplace(a, st) && a->ne[0] == n_cols && n_cols <= 8 && cat->ne[0] <= 36;
+    const bool inplace_a = ggml_cuda_conv_store_exact_inplace(a, st) && a->ne[0] == n_cols && n_cols <= 8;
     if (ggml_cuda_tensors_overlap(cat, a) || ggml_cuda_tensors_overlap(cat, b) || ggml_cuda_tensors_overlap(st, b) ||
             (ggml_cuda_tensors_overlap(st, a) && !inplace_a)) {
         return -1;

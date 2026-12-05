@@ -33,6 +33,7 @@ static __global__ void conv_store_f32(
 
 // the same copy for long inputs, in 32x32 (column, channel) tiles: read along the channels (b is a transpose,
 // contiguous in the channels), write along the columns
+template <bool WRITE_STATE>
 static __global__ void conv_store_tiled_f32(
         const char * __restrict__ a, const char * __restrict__ b, float * __restrict__ cat, char * __restrict__ state,
         const int ne0, const int nch, const int n_a,
@@ -63,14 +64,36 @@ static __global__ void conv_store_tiled_f32(
         if (i0 < ne0 && c < nch) {
             const float v = tile[tx][ty + k];
             cat[((int64_t) i2*nch + c)*ne0 + i0] = v;
-            const int j0 = i0 - col0;
-            if (j0 >= 0 && j0 < n_cols) {
-                const uint32_t l  = (uint32_t) (j0 + (int64_t) n_cols*(c + (int64_t) nch*i2));
-                const uint2    e0 = fast_div_modulo(l, s_ne0);
-                const uint2    e1 = fast_div_modulo(e0.x, s_ne1);
-                *(float *) (state + e0.y*s_nb0 + e1.y*s_nb1 + e1.x*s_nb2) = v;
+            if constexpr (WRITE_STATE) {
+                const int j0 = i0 - col0;
+                if (j0 >= 0 && j0 < n_cols) {
+                    const uint32_t l  = (uint32_t) (j0 + (int64_t) n_cols*(c + (int64_t) nch*i2));
+                    const uint2    e0 = fast_div_modulo(l, s_ne0);
+                    const uint2    e1 = fast_div_modulo(e0.x, s_ne1);
+                    *(float *) (state + e0.y*s_nb0 + e1.y*s_nb1 + e1.x*s_nb2) = v;
+                }
             }
         }
+    }
+}
+
+// second pass for long in-place conv_store (ne0 >= 32, a->data == state->data): copy tail columns
+// [col0, col0 + n_cols) of cat into the contiguous [n_cols, nch, n_s] state slice after the tiled
+// pass has finished reading a
+static __global__ void conv_store_tail_f32(
+        const float * __restrict__ cat, char * __restrict__ state,
+        const int ne0, const int nch, const int n_s,
+        const int col0, const int n_cols, const int64_t s_nb1) {
+    const int64_t idx = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (idx >= (int64_t) nch*n_s) {
+        return;
+    }
+    const int c  = (int) (idx % nch);
+    const int i2 = (int) (idx / nch);
+    const float * src = cat + idx*ne0 + col0;
+    float *       dst = (float *) (state + (int64_t) i2*s_nb1) + (int64_t) c*n_cols;
+    for (int j = 0; j < n_cols; ++j) {
+        dst[j] = src[j];
     }
 }
 
@@ -111,6 +134,25 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
     GGML_ASSERT(ggml_nelements(st) <= INT32_MAX);
     if (p.a->data == st->data) {
         GGML_ASSERT(p.a->ne[0] == p.n_cols && p.n_cols <= 8);
+        if (cat->ne[0] >= 32) {
+            const int64_t gy = (cat->ne[1] + 31)/32;
+            const int64_t gz = cat->ne[2];
+            GGML_ASSERT(gy <= 65535 && gz <= 65535);
+            const dim3 grid((cat->ne[0] + 31)/32, gy, gz);
+            conv_store_tiled_f32<false><<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
+                (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, nullptr,
+                (int) cat->ne[0], (int) cat->ne[1], (int) p.a->ne[0],
+                p.a->nb[0], p.a->nb[1], p.a->nb[2], p.b->nb[0], p.b->nb[1], p.b->nb[2],
+                (int) p.col0, (int) p.n_cols, uint3{0, 0, 0}, uint3{0, 0, 0}, 0, 0, 0);
+            const int64_t n = cat->ne[1]*cat->ne[2];
+            const int block = 256;
+            conv_store_tail_f32<<<(n + block - 1)/block, block, 0, ctx.stream()>>>(
+                (const float *) cat->data, (char *) st->data,
+                (int) cat->ne[0], (int) cat->ne[1], (int) cat->ne[2],
+                (int) p.col0, (int) p.n_cols, st->nb[1]);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const int64_t n = cat->ne[1]*cat->ne[2];
         const int block = 256;
         conv_store_inplace_f32<<<(n + block - 1)/block, block, 0, ctx.stream()>>>(
@@ -126,7 +168,7 @@ void ggml_cuda_op_conv_store(ggml_backend_cuda_context & ctx, const ggml_cuda_co
         const int64_t gz = cat->ne[2];
         GGML_ASSERT(gy <= 65535 && gz <= 65535);
         const dim3 grid((cat->ne[0] + 31)/32, gy, gz);
-        conv_store_tiled_f32<<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
+        conv_store_tiled_f32<true><<<grid, dim3(32, 8, 1), 0, ctx.stream()>>>(
             (const char *) p.a->data, (const char *) p.b->data, (float *) cat->data, (char *) st->data,
             (int) cat->ne[0], (int) cat->ne[1], (int) p.a->ne[0],
             p.a->nb[0], p.a->nb[1], p.a->nb[2], p.b->nb[0], p.b->nb[1], p.b->nb[2],

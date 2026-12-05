@@ -13044,10 +13044,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_seqs : {1, 3}) {
             test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs, false));
             test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs, false));
-            if (n_tok <= 32) {
-                test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs, true));
-                test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs, true));
-            }
+            test_cases.emplace_back(new test_conv_store(1024, 4, n_tok, n_seqs, true));
+            test_cases.emplace_back(new test_conv_store(2304, 4, n_tok, n_seqs, true));
         }
     }
     for (int64_t n_tok : {1, 3, 40}) {
