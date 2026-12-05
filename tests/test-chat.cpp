@@ -3188,6 +3188,28 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .expect(message_assist_call_idx)
             .run();
+
+        // JSON schema applied to content even when tools are active (AUTO)
+        tst.test(
+               "<|START_THINKING|>I need to output the invoice details in JSON<|END_THINKING|>"
+               "<|START_RESPONSE|>{\"amount\": 123.45, \"date\": \"2025-12-03\"}<|END_RESPONSE|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+
+        tst.test(
+               "<|START_THINKING|><|END_THINKING|>"
+               "<|START_ACTION|>[\n"
+               "    {\"tool_call_id\": \"0\", \"tool_name\": \"special_function\", \"parameters\": {\"arg1\": 1}}\n"
+               "]<|END_ACTION|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .json_schema(invoice_schema)
+            .expect(message_assist_call_idx)
+            .run();
     }
 
     {

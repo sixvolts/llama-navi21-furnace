@@ -814,25 +814,29 @@ struct llama_mmap::impl {
         }
         prefetch_stop.store(false, std::memory_order_relaxed);
         // plain reads: POSIX_FADV_WILLNEED is best effort and gives up quietly under memory pressure
-        prefetch_thread = std::thread([this, rs]() {
-            const size_t chunk = 8u << 20;
-            std::vector<char> buf(chunk);
-            for (const auto & r : rs) {
-                for (size_t off = r.first; off < r.second && !prefetch_stop.load(std::memory_order_relaxed); ) {
-                    const ssize_t n = pread(own_fd, buf.data(), std::min(chunk, r.second - off), off);
-                    if (n < 0) {
-                        if (errno == EINTR) {
-                            continue;
+        try {
+            prefetch_thread = std::thread([this, rs]() {
+                const size_t chunk = 8u << 20;
+                std::vector<char> buf(chunk);
+                for (const auto & r : rs) {
+                    for (size_t off = r.first; off < r.second && !prefetch_stop.load(std::memory_order_relaxed); ) {
+                        const ssize_t n = pread(own_fd, buf.data(), std::min(chunk, r.second - off), off);
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
+                        if (n == 0) {
+                            break;
+                        }
+                        off += (size_t) n;
                     }
-                    if (n == 0) {
-                        break;
-                    }
-                    off += (size_t) n;
                 }
-            }
-        });
+            });
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("warning: failed to start lazy prefetch thread: %s\n", e.what());
+        }
     }
 
     ~impl() {

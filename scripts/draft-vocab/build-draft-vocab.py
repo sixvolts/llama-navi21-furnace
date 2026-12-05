@@ -77,16 +77,23 @@ rows = np.array(head.data)[ids]            # quantized rows as raw bytes
 
 src = gguf.GGUFReader(args.drafter)
 arch = src.fields['general.architecture'].contents()
-n_embd_src = int(src.fields[f'{arch}.embedding_length'].contents())
-if n_embd_src != n_embd_tgt:
-    sys.exit(f'embedding_length mismatch: drafter has {n_embd_src}, target output.weight has {n_embd_tgt}')
 if arch == 'dflash':
     head_name, drop = 'output.weight', set()
-elif arch == 'qwen35' and f'{arch}.nextn_predict_layers' in src.fields:
+elif f'{arch}.nextn_predict_layers' in src.fields and f'{arch}.block_count' in src.fields:
     il = src.fields[f'{arch}.block_count'].contents() - 1
     head_name, drop = f'blk.{il}.nextn.shared_head_head.weight', {'output.weight'}
 else:
-    sys.exit(f'{args.drafter}: not a supported DFlash or Qwen3.5 MTP drafter (architecture {arch})')
+    sys.exit(f'{args.drafter}: not a supported DFlash or MTP drafter (architecture {arch})')
+src_head = next((t for t in src.tensors if t.name == head_name), None)
+if src_head is None and drop:
+    src_head = next((t for t in src.tensors if t.name in drop), None)
+if src_head is not None:
+    if int(src_head.shape[0]) != n_embd_tgt:
+        sys.exit(f'head width mismatch: drafter {src_head.name} has {int(src_head.shape[0])}, target output.weight has {n_embd_tgt}')
+elif f'{arch}.embedding_length' in src.fields:
+    n_embd_src = int(src.fields[f'{arch}.embedding_length'].contents())
+    if n_embd_src != n_embd_tgt:
+        sys.exit(f'embedding_length mismatch: drafter has {n_embd_src}, target output.weight has {n_embd_tgt}')
 
 w = gguf.GGUFWriter(args.out, arch)
 for name, fld in src.fields.items():

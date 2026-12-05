@@ -93,6 +93,15 @@ common_chat_params common_chat_params_init_cohere2(const common_chat_template & 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
             return gen + reasoning + p.space() + tools_parser + end;
         }
+        if (has_response_format) {
+            auto schema_content = p.optional(p.literal(RESP_START)) +
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                p.optional(p.literal(RESP_END));
+            return gen + reasoning + p.choice({
+                schema_content + p.optional(p.space() + tools_parser),
+                p.space() + tools_parser,
+            }) + end;
+        }
         // Content-first, then optional tool action (avoids non-backtracking choice on the
         // tool-section trigger). The response may be <|START_RESPONSE|>...<|END_RESPONSE|>
         // wrapped or bare; strip wrapper tokens and let content run up to any tool action.
