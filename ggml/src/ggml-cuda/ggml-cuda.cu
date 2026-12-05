@@ -8262,7 +8262,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             // sources, so they stay allocated until the conv. Not until its output: b is a view of the residual, which
             // the output then could not replace, and the output would land on the CONCAT the resid fusion reads
             if (cgraph->nodes[i]->op == GGML_OP_SSM_CONV && cgraph->nodes[i]->src[0]->op == GGML_OP_CONCAT &&
-                    cgraph->nodes[i]->src[1]->ne[0] == 4 && cgraph->nodes[i]->ne[1] <= 32) {
+                    cgraph->nodes[i]->src[1]->ne[0] == 4) {
                 ggml_tensor * cat = cgraph->nodes[i]->src[0];
                 params->add_alloc_dep(params->user_data, cat->src[0], cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, cat->src[1], cgraph->nodes[i]);

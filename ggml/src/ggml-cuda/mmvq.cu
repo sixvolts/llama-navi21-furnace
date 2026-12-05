@@ -1799,8 +1799,8 @@ void ggml_cuda_mul_mat_vec_q(
     {
         // EXPERIMENT: repacked-weight kernel (see mmvq-rowpack.cuh)
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        if (ne12 == 1 && ne13 == 1 && ggml_cuda_rowpack_applicable(src0, ids, fusion != nullptr, ncols_dst, cc)) {
-            ggml_cuda_mul_mat_vec_rowpack(ctx, src0, src1_q8_1_ptr, dst_d, ncols_dst, stride_col_y, stride_col_dst, stream);
+        if (ne12 == 1 && ne13 == 1 && ggml_cuda_rowpack_applicable(src0, ids, fusion != nullptr, ncols_dst, cc) &&
+                ggml_cuda_mul_mat_vec_rowpack(ctx, src0, src1_q8_1_ptr, dst_d, ncols_dst, stride_col_y, stride_col_dst, stream)) {
             return;
         }
     }

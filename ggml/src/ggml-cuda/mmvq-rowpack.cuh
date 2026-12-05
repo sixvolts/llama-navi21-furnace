@@ -90,6 +90,14 @@ static __device__ __forceinline__ float2 rowpack_half2(const uint32_t w) {
 // The activations are wave-uniform and read through scalar loads (SGPR operands of v_dot4);
 // staging them through shared memory was measured 5x slower (both dot operands then need
 // vector registers and the 8-column instance spills).
+static __device__ __forceinline__ int rowpack_readfirstlane(const int x) {
+#ifdef GGML_USE_HIP
+    return __builtin_amdgcn_readfirstlane(x);
+#else
+    return x;
+#endif
+}
+
 template <ggml_type type, int ncols>
 __launch_bounds__(ROWPACK_ROWS, 1)
 static __global__ void mul_mat_vec_q45k_rowpack(
@@ -99,8 +107,8 @@ static __global__ void mul_mat_vec_q45k_rowpack(
     const int tile   = blockIdx.x;
     const int nsplit = gridDim.y;
     // wave-uniform loop bounds, stated as such so the address arithmetic stays on the scalar unit
-    const int b0 = __builtin_amdgcn_readfirstlane((int) ((int64_t) nsb *  blockIdx.y      / nsplit));
-    const int b1 = __builtin_amdgcn_readfirstlane((int) ((int64_t) nsb * (blockIdx.y + 1) / nsplit));
+    const int b0 = rowpack_readfirstlane((int) ((int64_t) nsb *  blockIdx.y      / nsplit));
+    const int b1 = rowpack_readfirstlane((int) ((int64_t) nsb * (blockIdx.y + 1) / nsplit));
     constexpr int PIECES = type == GGML_TYPE_Q5_K ? ROWPACK_Q5K_PIECES : ROWPACK_Q4K_PIECES;
     constexpr int QS0    = type == GGML_TYPE_Q5_K ? 3 : 1;   // first qs piece (Q5_K: pieces 1..2 are qh)
     const uint4 * base = wp + (int64_t) tile * nsb * PIECES * ROWPACK_ROWS;
@@ -201,8 +209,8 @@ static __global__ void mul_mat_vec_q6k_rowpack(
     const int r      = threadIdx.x;
     const int tile   = blockIdx.x;
     const int nsplit = gridDim.y;
-    const int b0 = __builtin_amdgcn_readfirstlane((int) ((int64_t) nsb *  blockIdx.y      / nsplit));
-    const int b1 = __builtin_amdgcn_readfirstlane((int) ((int64_t) nsb * (blockIdx.y + 1) / nsplit));
+    const int b0 = rowpack_readfirstlane((int) ((int64_t) nsb *  blockIdx.y      / nsplit));
+    const int b1 = rowpack_readfirstlane((int) ((int64_t) nsb * (blockIdx.y + 1) / nsplit));
     const uint4 * base = wp + (int64_t) tile * nsb * ROWPACK_Q6K_PIECES * ROWPACK_ROWS;
     const uint32_t * ycol[ncols];
 #pragma unroll
@@ -326,17 +334,54 @@ static inline bool ggml_cuda_rowpack_type_enabled(const ggml_type type) {
     }
 }
 
-static ggml_cuda_rowpack_entry ggml_cuda_rowpack_get(const ggml_tensor * src0, cudaStream_t stream) {
-    static std::unordered_map<const void *, ggml_cuda_rowpack_entry> cache;
+struct ggml_cuda_rowpack_key {
+    int          device;
+    const void * data;
+    ggml_type    type;
+    int          nrows;
+    int          nsb;
+
+    bool operator==(const ggml_cuda_rowpack_key & o) const {
+        return device == o.device && data == o.data && type == o.type && nrows == o.nrows && nsb == o.nsb;
+    }
+};
+
+struct ggml_cuda_rowpack_key_hash {
+    size_t operator()(const ggml_cuda_rowpack_key & k) const {
+        size_t h = std::hash<const void *>{}(k.data);
+        h ^= std::hash<int>{}(k.device) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}((int) k.type) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.nrows) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.nsb) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+static bool ggml_cuda_rowpack_try_get(const int device, const ggml_tensor * src0, cudaStream_t stream, ggml_cuda_rowpack_entry & out) {
+    static std::unordered_map<ggml_cuda_rowpack_key, ggml_cuda_rowpack_entry, ggml_cuda_rowpack_key_hash> cache;
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
-    auto it = cache.find(src0->data);
+    const ggml_cuda_rowpack_key key = { device, src0->data, src0->type, (int) src0->ne[1], (int) (src0->ne[0] / QK_K) };
+    auto it = cache.find(key);
     if (it != cache.end()) {
-        return it->second;
+        out = it->second;
+        return true;
     }
+    // cannot cudaMalloc or cudaStreamSynchronize while capturing a graph: fall back to the standard kernel
+#ifdef GGML_USE_HIP
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
+        return false;
+    }
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+#endif
     ggml_cuda_rowpack_entry e;
-    e.nrows  = (int) src0->ne[1];
-    e.nsb    = (int) (src0->ne[0] / QK_K);
+    e.nrows  = key.nrows;
+    e.nsb    = key.nsb;
     e.pieces = ggml_cuda_rowpack_pieces(src0->type);
     const int64_t ntiles = (e.nrows + ROWPACK_ROWS - 1) / ROWPACK_ROWS;
     const int64_t npieces = ntiles * e.nsb * e.pieces * ROWPACK_ROWS;
@@ -345,21 +390,26 @@ static ggml_cuda_rowpack_entry ggml_cuda_rowpack_get(const ggml_tensor * src0, c
     rowpack_repack<<<(unsigned) nblocks, 256, 0, stream>>>((const uint16_t *) src0->data, e.data, e.nrows, e.nsb, e.pieces, (int) ggml_type_size(src0->type));
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    cache[src0->data] = e;
-    return e;
+    cache[key] = e;
+    out = e;
+    return true;
 }
 
 // true when this call can and should take the rowpack path
 static inline bool ggml_cuda_rowpack_applicable(const ggml_tensor * src0, const ggml_tensor * ids, const bool has_fusion, const int64_t ncols_dst, const int cc) {
     return ggml_cuda_rowpack_enabled() && GGML_CUDA_CC_IS_RDNA2(cc) && ggml_cuda_rowpack_pieces(src0->type) != 0 && ggml_cuda_rowpack_type_enabled(src0->type) && !ids && !has_fusion &&
+           src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
            src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) && ncols_dst >= ggml_cuda_rowpack_min_ncols() && ncols_dst <= 8 &&
            src0->ne[0] % QK_K == 0;
 }
 
-static void ggml_cuda_mul_mat_vec_rowpack(
+static bool ggml_cuda_mul_mat_vec_rowpack(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1, float * dst_d,
         const int64_t ncols_dst, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
-    const ggml_cuda_rowpack_entry e = ggml_cuda_rowpack_get(src0, stream);
+    ggml_cuda_rowpack_entry e;
+    if (!ggml_cuda_rowpack_try_get(ctx.device, src0, stream, e)) {
+        return false;
+    }
     const int ntiles = (e.nrows + ROWPACK_ROWS - 1) / ROWPACK_ROWS;
 
     // enough waves to keep the memory pipeline full: about 7 per SIMD on a 36-WGP part
@@ -418,4 +468,5 @@ static void ggml_cuda_mul_mat_vec_rowpack(
         rowpack_reduce<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(part_d, dst_d, (int) ncols_dst, e.nrows, (int) stride_col_dst, nsplit);
         CUDA_CHECK(cudaGetLastError());
     }
+    return true;
 }

@@ -116,7 +116,8 @@ static __device__ __forceinline__ void ggml_cuda_norm_write_q8_1_x4(block_q8_1 *
     const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
     const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
 
-    const int sum = warp_reduce_sum<lanes>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+    // reduce as float (exact for |sum| <= 32*127): on CUDA Ampere+, warp_reduce_sum<width>(int) ignores width
+    const float sum = warp_reduce_sum<lanes>((float) ((int) q0 + (int) q1 + (int) q2 + (int) q3));
 
     const int64_t ib  = i_cont0 / QK8_1;
     const int     iqs = i_cont0 % QK8_1;

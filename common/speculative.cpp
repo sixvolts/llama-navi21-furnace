@@ -2963,7 +2963,7 @@ struct common_spec_cost_policy {
                 const double d = v.size() >= 2 ? v.back() - v[v.size() - 2] : slope0*v[0];
                 for (int32_t k = 1; k <= cap; ++k) {
                     const int32_t n = (int32_t) v.size();
-                    fixed_us[k] = k <= n ? v[k - 1] : v.back() + d*(k - n);
+                    fixed_us[k] = std::max(1e-3, k <= n ? v[k - 1] : v.back() + d*(k - n));
                 }
             }
         }
@@ -3032,7 +3032,7 @@ struct common_spec_cost_policy {
             a = (sy - b*sx) / sw;
         }
         for (int32_t k = 1; k <= cap; ++k) {
-            out[k] = cost_n[k] >= 8.0f ? cost_us[k] : std::max(a + b*k, 1e-3);
+            out[k] = std::max(cost_n[k] >= 8.0f ? cost_us[k] : a + b*k, 1e-3);
         }
         return sw_n >= 4.0f ? 2.0*sw_us : switch0*out[1];
     }

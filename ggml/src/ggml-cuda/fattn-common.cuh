@@ -1044,7 +1044,12 @@ static __global__ void flash_attn_q_to_half2(
     half2       * out = Q_h2 + row*(ne00/2);
 
     for (int i = threadIdx.x; i < ne00/2; i += blockDim.x) {
-        out[i] = make_half2(q[2*i + 0]*scale, q[2*i + 1]*scale);
+        half2 h2 = make_half2(q[2*i + 0]*scale, q[2*i + 1]*scale);
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+        // Must match flash_attn_tile's 0.25x Q prescale / 4.0x KQ_acc rescale when v_dot2_f32_f16 is unavailable.
+        h2 *= make_half2(0.25f, 0.25f);
+#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+        out[i] = h2;
     }
 }
 
@@ -1234,8 +1239,8 @@ void launch_fattn(
         // that (e.g. 22 instead of 16 for a 2-wave block) choose a worse KV split and run slower
         const int waves_per_simd  = std::min(8, 1024 / vgprs);
         const size_t lds          = attr.sharedSizeBytes + nbytes_shared;
-        int blocks = 4*waves_per_simd / waves_per_block;
-        if (lds > 0) {
+        int blocks = lds <= 64*1024 ? (4*waves_per_simd / waves_per_block) : 0;
+        if (lds > 0 && blocks > 0) {
             blocks = std::min(blocks, int((128*1024) / lds));
         }
         if (attr.maxThreadsPerBlock >= nthreads && blocks > max_blocks_per_sm) {
@@ -1247,8 +1252,12 @@ void launch_fattn(
     int parallel_blocks = max_blocks_per_sm;
     // debugging aid: pin the KV split so two kernels can be compared bit for bit (the split
     // follows the kernel's occupancy otherwise, and a different split is a different reduction order)
-    if (const char * env = getenv("GGML_CUDA_FA_PARALLEL_BLOCKS")) {
-        parallel_blocks = max_blocks_per_sm = std::max(1, atoi(env));
+    static const int env_parallel_blocks = [] {
+        const char * env = getenv("GGML_CUDA_FA_PARALLEL_BLOCKS");
+        return env ? std::max(1, atoi(env)) : 0;
+    }();
+    if (env_parallel_blocks > 0) {
+        parallel_blocks = max_blocks_per_sm = env_parallel_blocks;
     }
 
     const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
