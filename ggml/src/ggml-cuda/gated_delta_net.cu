@@ -434,6 +434,11 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || ggml_cuda_info().devices[device].warp_size != 32) {
         return false;
     }
+    // On RDNA2 (no WMMA), gdn_mma is never supported so large prefill batches fall back to the token-by-token kernel.
+    // The prologue variant uses more registers and slows down long sequential loops (pp512); cap it to short batches.
+    if (v->ne[2] > 32) {
+        return false;
+    }
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
