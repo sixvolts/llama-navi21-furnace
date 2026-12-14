@@ -1503,6 +1503,9 @@ static inline ggml_cuda_q8_1_cache::key_t ggml_cuda_q8_1_cache_key(
              ne10_padded, (int64_t) stream_no };
 }
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1540,6 +1543,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
     ggml_cuda_q8_1_cache     q8_1_cache;   // cleared at the start of every graph evaluation
 
     // a conv_store (CONCAT(a, b) and the CPY of its last columns to the state) deferred to the short convolution that
