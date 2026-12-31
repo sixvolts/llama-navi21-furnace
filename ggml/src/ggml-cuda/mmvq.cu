@@ -1689,7 +1689,8 @@ static char * mmvq_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor 
         src1_q8_1_ptr = q8_1_owned->get();
         quantize_row_q8_1_cuda(src1_d, src1_q8_1_ptr, ne10, q_s11, q_s12, q_s13, ne10_padded, ne11, ne12, ne13, stream);
         if (!q8_1_cache_off) {
-            ctx.q8_1_cache.insert(q8_1_key, std::move(q8_1_owned));
+            const char * lo = (const char *) src1_d;
+            ctx.q8_1_cache.insert(q8_1_key, lo, lo + ggml_cuda_tensor_span(src1), std::move(q8_1_owned));
         }
     }
     return src1_q8_1_ptr;

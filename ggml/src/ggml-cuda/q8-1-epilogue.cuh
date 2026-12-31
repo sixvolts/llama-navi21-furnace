@@ -69,6 +69,7 @@ static inline void ggml_cuda_q8_1_prefill_register(ggml_backend_cuda_context & c
         return;
     }
     const ggml_tensor * src1 = mm->src[1];
+    const char * lo = (const char *) src1->data;
     ctx.q8_1_cache.insert(ggml_cuda_q8_1_cache_key(src1, src1->data, GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING), ctx.curr_stream_no),
-        std::move(owned));
+        lo, lo + ggml_cuda_tensor_span(src1), std::move(owned));
 }

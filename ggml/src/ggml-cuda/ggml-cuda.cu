@@ -4793,10 +4793,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
-// whether the bytes [data, data + nbytes) of two tensors overlap
+// whether the addressed byte spans [data, data + span) of two tensors overlap
 static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
-    const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data; const uintptr_t a1 = a0 + ggml_cuda_tensor_span(a);
+    const uintptr_t b0 = (uintptr_t) b->data; const uintptr_t b1 = b0 + ggml_cuda_tensor_span(b);
     return a0 < b1 && b0 < a1;
 }
 
@@ -5019,10 +5022,8 @@ static int ggml_cuda_try_cpy_multi_fusion(ggml_backend_cuda_context * cuda_ctx, 
 
     // the copies must not write over each other: order would matter
     for (int x = 0; x < n; ++x) {
-        const char * bx = (const char *) dsts[x]->data;
         for (int y = x + 1; y < n; ++y) {
-            const char * by = (const char *) dsts[y]->data;
-            if (bx < by + ggml_nbytes(dsts[y]) && by < bx + ggml_nbytes(dsts[x])) {
+            if (ggml_cuda_tensors_overlap(dsts[x], dsts[y])) {
                 return 0;
             }
         }
@@ -8669,6 +8670,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cuda_ctx->q8_1_cache.invalidate(node);
+                const uint64_t q8_1_pre_seq = cuda_ctx->q8_1_cache.seq;
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -8679,6 +8682,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = 1; j <= nodes_to_skip; ++j) {
+                        const ggml_tensor * skipped = cgraph->nodes[i + j];
+                        if (!ggml_cuda_is_view_or_noop(skipped) && (skipped->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                            cuda_ctx->q8_1_cache.invalidate(skipped, q8_1_pre_seq);
+                        }
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
