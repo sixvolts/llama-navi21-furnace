@@ -372,6 +372,7 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 # MTP / DFlash / DSpark bitwise shortlist internal ops (model-free) + optional GGUF graph test
 llama_build_and_test(test-mtp-shortlist.cpp LINK ggml)
+llama_build_and_test(test-furnace-core.cpp)
 llama_build(test-shortlist-graph.cpp)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

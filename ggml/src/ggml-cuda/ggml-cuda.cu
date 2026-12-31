@@ -9255,7 +9255,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         params->add_alloc_dep(params->user_data, c->src[1], until);
                     }
                 }
-                if (until == m2) {
+                if (m1 && m2) {
                     ggml_tensor * q = m1->src[1];
                     params->add_alloc_dep(params->user_data, q, m2);
                     if (q->op == GGML_OP_REPEAT) {
